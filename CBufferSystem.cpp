@@ -11,8 +11,32 @@
 #include "esp_heap_caps.h"
 #include "COTASystem.h"
 #include "CSpiffsSystem.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
 
 static const char *TAG = "buf";
+
+static bool getBufferLayout(const json &request, uint64_t size, uint16_t &part, uint16_t &lastPart)
+{
+    uint64_t partSize = BUF_PART_SIZE;
+    const auto requested = request.find("part");
+    if (requested != request.end())
+    {
+        if (!requested->is_number_integer() ||
+            (!requested->is_number_unsigned() && requested->get<int64_t>() <= 0))
+            return false;
+        partSize = requested->get<uint64_t>();
+    }
+    if (size == 0 || size > UINT32_MAX || partSize == 0 || partSize > UINT16_MAX)
+        return false;
+    const uint64_t last = (size - 1) / partSize;
+    if (last > UINT16_MAX)
+        return false; // Receive packets use a 16-bit part number.
+    part = static_cast<uint16_t>(partSize);
+    lastPart = static_cast<uint16_t>(last);
+    return true;
+}
 
 /**
  * @brief Initialize buffer with specified size
@@ -79,25 +103,16 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
         // Buffer creation command
         if (cmd["buf"].contains("create") && cmd["buf"]["create"].is_number_unsigned())
         {
-            uint32_t x = cmd["buf"]["create"].template get<uint32_t>();
-
-            // Initialize buffer with specified size
-            if (init(x))
+            const auto size = cmd["buf"]["create"].get<uint64_t>();
+            uint16_t part, lastPart;
+            if (!getBufferLayout(cmd["buf"], size, part, lastPart))
             {
-                // Set buffer part size
-                if (cmd["buf"].contains("part") && cmd["buf"]["part"].is_number_unsigned())
-                {
-                    mPart = cmd["buf"]["part"].template get<uint16_t>();
-                }
-                else
-                {
-                    mPart = BUF_PART_SIZE;
-                }
-
-                // Calculate last part number
-                mLastPart = mSize / mPart;
-                if (mSize % mPart == 0)
-                    mLastPart--;
+                answer["buf"]["error"] = "Invalid buffer size or part";
+            }
+            else if (init(static_cast<uint32_t>(size)))
+            {
+                mPart = part;
+                mLastPart = lastPart;
 
                 // Create array of flags to track filled parts
                 mParts = new uint8_t[mLastPart + 1];
@@ -112,7 +127,7 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
             else
             {
                 std::string str = "Buf wasn't created ";
-                str += std::to_string(x);
+                str += std::to_string(size);
                 answer["buf"]["error"] = str;
             }
         }
@@ -167,16 +182,19 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
         // OTA update from buffer command
         else if (cmd["buf"].contains("ota"))
         {
-            if (mBuffer == nullptr)
+            if (mBuffer == nullptr || mParts == nullptr)
             {
                 answer["buf"]["error"] = "Buf wasn't created";
             }
+            else if (!mRead && std::find(mParts, mParts + mLastPart + 1, uint8_t{0}) != mParts + mLastPart + 1)
+            {
+                // For an uploaded buffer the flags indicate received parts. For a file-loaded
+                // buffer they only track unread parts; getData() does not erase the file bytes.
+                answer["buf"]["error"] = "Buf is incomplete";
+            }
             else
             {
-                // Perform OTA update from buffer content
-                answer["buf"] = json::parse("{" + COTASystem::update(mBuffer, mSize) + "}");
-
-                // Optionally free buffer after update
+                answer["buf"] = COTASystem::update(mBuffer, mSize);
                 if (cmd["buf"].contains("free"))
                     free();
             }
@@ -188,7 +206,7 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
             std::string str = "/spiffs/" + fname;
 
             // Open file for reading
-            FILE *f = std::fopen(str.c_str(), "r");
+            FILE *f = std::fopen(str.c_str(), "rb");
             if (f == nullptr)
             {
                 ESP_LOGW(TAG, "Failed to open file %s", fname.c_str());
@@ -198,27 +216,19 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
             {
                 answer["buf"]["fr"] = fname;
 
-                // Get file size
-                std::fseek(f, 0, SEEK_END);
-                int32_t sz = std::ftell(f);
-
-                // Create buffer for file size
-                if (init(sz))
+                const long size = std::fseek(f, 0, SEEK_END) == 0 ? std::ftell(f) : -1;
+                uint16_t part, lastPart;
+                if (size <= 0 || !getBufferLayout(cmd["buf"], static_cast<uint64_t>(size), part, lastPart))
                 {
-                    // Set part size
-                    if (cmd["buf"].contains("part") && cmd["buf"]["part"].is_number_unsigned())
-                        mPart = cmd["buf"]["part"].template get<uint16_t>();
-                    else
-                        mPart = BUF_PART_SIZE;
+                    answer["buf"]["error"] = "Invalid buffer size or part";
+                }
+                else if (init(static_cast<uint32_t>(size)))
+                {
+                    mPart = part;
+                    mLastPart = lastPart;
 
-                    mLastPart = mSize / mPart;
-                    if (mSize % mPart == 0)
-                        mLastPart--;
-
-                    // Read data from file to buffer
-                    std::fseek(f, 0, SEEK_SET);
-                    size_t sz = std::fread(mBuffer, 1, mSize, f);
-                    if (sz == mSize)
+                    // Read data from file to buffer.
+                    if (std::fseek(f, 0, SEEK_SET) == 0 && std::fread(mBuffer, 1, mSize, f) == mSize)
                     {
                         // Initialize flags array - all parts filled
                         mParts = new uint8_t[mLastPart + 1];
@@ -236,7 +246,7 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
                 }
                 else
                 {
-                    answer["buf"]["error"] = "Buf wasn't created " + std::to_string(sz);
+                    answer["buf"]["error"] = "Buf wasn't created " + std::to_string(size);
                 }
                 std::fclose(f);
             }
@@ -278,52 +288,34 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
  */
 void CBufferSystem::addData(uint8_t *data, uint32_t size)
 {
-    if ((mBuffer != nullptr) && (mParts != nullptr))
+    if (mBuffer == nullptr || mParts == nullptr)
     {
-        // Extract part number from first two data bytes
-        uint16_t part = data[0] + data[1] * 256;
-
-        // Check if part number is in valid range
-        if (part < mLastPart)
-        {
-            // Check data size for regular part
-            if (size == (mPart + 2))
-            {
-                // Copy data to appropriate buffer position
-                std::memcpy(&mBuffer[part * mPart], &data[2], mPart);
-
-                // Check if we're overwriting existing part
-                if (mParts[part] != 0)
-                    ESP_LOGW(TAG, "rewrite part %d", part);
-                else
-                    mParts[part] = 1; // Mark part as filled
-            }
-            else
-                ESP_LOGE(TAG, "size %ld != %d for %d", (size - 2), mPart, part);
-        }
-        // Handle last part (may be smaller size)
-        else if (part == mLastPart)
-        {
-            uint32_t sz = mSize - mLastPart * mPart; // Size of last part
-            if (size == (sz + 2))
-            {
-                // Copy last part data
-                std::memcpy(&mBuffer[part * mPart], &data[2], sz);
-
-                // Check overwrite
-                if (mParts[part] != 0)
-                    ESP_LOGW(TAG, "rewrite part %d", part);
-                else
-                    mParts[part] = 1; // Mark as filled
-            }
-            else
-                ESP_LOGE(TAG, "size %ld != %ld for %d", (size - 2), sz, part);
-        }
-        else
-            ESP_LOGE(TAG, "part %d > %d", part, mPart);
-    }
-    else
         ESP_LOGE(TAG, "mBuffer == null");
+        return;
+    }
+    if (data == nullptr || size < 2)
+    {
+        ESP_LOGE(TAG, "missing part number");
+        return;
+    }
+    const uint16_t part = static_cast<uint16_t>(data[0] + data[1] * 256);
+    if (part > mLastPart)
+    {
+        ESP_LOGE(TAG, "part %d > %d", part, mLastPart);
+        return;
+    }
+    const uint32_t offset = static_cast<uint32_t>(part) * mPart;
+    const uint32_t bytes = part < mLastPart ? mPart : mSize - offset;
+    if (size - 2 != bytes)
+    {
+        ESP_LOGE(TAG, "size %lu != %lu for %d", static_cast<unsigned long>(size - 2),
+                 static_cast<unsigned long>(bytes), part);
+        return;
+    }
+    std::memcpy(mBuffer + offset, data + 2, bytes);
+    if (mParts[part] != 0)
+        ESP_LOGW(TAG, "rewrite part %d", part);
+    mParts[part] = 1;
 }
 
 /**
@@ -340,24 +332,15 @@ uint8_t *CBufferSystem::getData(uint32_t &size, uint16_t &index)
     if (mRead && (mParts != nullptr))
     {
         // Find first filled part
-        for (int i = 0; i <= mLastPart; i++)
+        for (uint32_t i = 0; i <= mLastPart; ++i)
         {
             if (mParts[i] == 1)
             {
                 mParts[i] = 0; // Mark part as read
-
-                // Determine part size
-                if (i < mLastPart)
-                {
-                    size = mPart; // Regular part
-                }
-                else
-                {
-                    size = mSize - i * mPart; // Last part
-                }
-
-                res = &mBuffer[i * mPart]; // Pointer to data
-                index = i;                 // Part number
+                const uint32_t offset = i * mPart;
+                size = i < mLastPart ? mPart : mSize - offset;
+                res = mBuffer + offset;
+                index = static_cast<uint16_t>(i);
                 break;
             }
         }

@@ -23,6 +23,56 @@
 
 static const char *TAG = "spiffs"; ///< Tag for logging
 
+namespace
+{
+enum class MountMode { Runtime, ProbeUnmounted, ProbeMounted };
+MountMode mountMode = MountMode::Runtime;
+esp_partition_t probePartition; // The LittleFS driver retains this descriptor until unmount.
+
+bool mountLittlefs(bool readOnly, bool allowFormat)
+{
+    esp_vfs_littlefs_conf_t conf = {};
+    conf.base_path = "/spiffs";
+    conf.format_if_mount_failed = !readOnly && allowFormat;
+    conf.read_only = readOnly;
+    if (readOnly)
+    {
+        const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_LITTLEFS, nullptr);
+        if (partition == nullptr)
+        {
+            ESP_LOGE(TAG, "Failed to find LittleFS partition");
+            return false;
+        }
+        // VFS blocks application writes. Also block any writes/erases at the
+        // flash partition layer, including those attempted inside the driver.
+        probePartition = *partition;
+        probePartition.readonly = true;
+        conf.partition = &probePartition;
+    }
+
+    const esp_err_t ret = esp_vfs_littlefs_register(&conf);
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to mount LittleFS%s (%s)", readOnly ? " read-only" : "", esp_err_to_name(ret));
+        return false;
+    }
+    return true;
+}
+
+bool unmountLittlefs()
+{
+    const esp_err_t ret = esp_vfs_littlefs_unregister(nullptr);
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to unregister LittleFS (%s)", esp_err_to_name(ret));
+        return false;
+    }
+    if (mountMode == MountMode::ProbeMounted)
+        mountMode = MountMode::ProbeUnmounted;
+    return true;
+}
+} // namespace
+
 // Static list of LittleFS event handlers
 // Stores pointers to functions that will be called at the beginning/end of write operations
 // Used to notify external modules about file system state
@@ -40,6 +90,9 @@ std::list<onWriteEvent *> CLittlefsSystem::mWriteQueue;
  */
 void CLittlefsSystem::writeEvent(bool lock)
 {
+    if (mountMode != MountMode::Runtime)
+        return;
+
     for (auto const &event : mWriteQueue)
     {
         event(lock);
@@ -86,54 +139,42 @@ void CLittlefsSystem::removeWriteEvent(onWriteEvent *event)
                   { return item == event; });
 }
 
-/*!
- * @brief Initialize LittleFS file system
- * @param check File system integrity check flag (true - check, false - don't check)
- * @return true - if initialization was successful, otherwise false
- *
- * Performs the following actions:
- * 1. Register LittleFS in Virtual File System (VFS)
- * 2. Check file system integrity (when check=true)
- * 3. Get and log partition information
- * 4. Restore file system if necessary
- *
- * \note When check=true performs long operation (may cause Watchdog timeout)
- * \warning Formatting file system will result in loss of all data
- */
-bool CLittlefsSystem::init(bool check)
+bool CLittlefsSystem::probe()
 {
-    // LittleFS mount configuration
-    // - base_path: root directory for LittleFS access
-    // - max_files: maximum number of simultaneously opened files
-    // - format_if_mount_failed: automatic formatting on mount failure
-    esp_vfs_littlefs_conf_t conf = {
-        .base_path = "/spiffs",
-        .partition_label = nullptr,
-        .format_if_mount_failed = true,
-        .read_only = false,
-        .dont_mount = false,
-        .grow_on_mount = false};
-
-    // Register LittleFS in VFS
-    // Returns ESP_OK on successful registration
-    esp_err_t ret = esp_vfs_littlefs_register(&conf);
-    if (ret != ESP_OK)
+    if (mountMode != MountMode::ProbeMounted)
     {
-        // Handle mount errors
-        if (ret == ESP_FAIL)
-        {
-            ESP_LOGE(TAG, "Failed to mount or format filesystem");
-        }
-        else if (ret == ESP_ERR_NOT_FOUND)
-        {
-            ESP_LOGE(TAG, "Failed to find LittleFS partition");
-        }
-        else
-        {
-            ESP_LOGE(TAG, "Failed to initialize LittleFS (%s)", esp_err_to_name(ret));
-        }
+        mountMode = MountMode::ProbeUnmounted;
+        mFreeMem = 0;
+        if (!mountLittlefs(true, false))
+            return false;
+        mountMode = MountMode::ProbeMounted;
+    }
+
+    size_t total = 0, used = 0;
+    const esp_err_t ret = esp_littlefs_info(nullptr, &total, &used);
+    // This driver also reports traversal errors as "fully used". Treat that
+    // ambiguous result conservatively during trial instead of formatting.
+    if (ret != ESP_OK || used >= total)
+    {
+        ESP_LOGE(TAG, "LittleFS probe got invalid, unavailable, or full partition usage (%s)", esp_err_to_name(ret));
+        mFreeMem = 0;
+        unmountLittlefs();
         return false;
     }
+
+    mFreeMem = total - used;
+    return true;
+}
+
+bool CLittlefsSystem::init(bool check, bool allowFormat)
+{
+    // After mark VALID, switch from the diagnostic mount to ordinary runtime.
+    if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
+        return false;
+    mountMode = MountMode::Runtime;
+
+    if (!mountLittlefs(false, allowFormat))
+        return false;
 
     // Additional transaction completion check
     check |= endTransaction(true);
@@ -145,7 +186,13 @@ bool CLittlefsSystem::init(bool check)
 
     // Get partition information
     size_t total = 0, used = 0;
-    ret = esp_littlefs_info(conf.partition_label, &total, &used);
+    esp_err_t ret = esp_littlefs_info(nullptr, &total, &used);
+    if (!allowFormat && (ret != ESP_OK || used >= total))
+    {
+        ESP_LOGE(TAG, "LittleFS unavailable after OTA confirmation (%s)", esp_err_to_name(ret));
+        unmountLittlefs();
+        return false;
+    }
     if (ret != ESP_OK)
     {
         // Warning about long operation when Watchdog is enabled
@@ -154,7 +201,7 @@ bool CLittlefsSystem::init(bool check)
 #endif
         // Attempt recovery through formatting
         ESP_LOGE(TAG, "Failed to get LittleFS partition information (%s). Formatting...", esp_err_to_name(ret));
-        ret = esp_littlefs_format(conf.partition_label);
+        ret = esp_littlefs_format(nullptr);
         return (ret == ESP_OK);
     }
     else
@@ -178,9 +225,8 @@ bool CLittlefsSystem::init(bool check)
  */
 void CLittlefsSystem::free()
 {
-    // Unregister LittleFS
-    // nullptr indicates unregistration of all partitions
-    esp_vfs_littlefs_unregister(nullptr);
+    if (mountMode != MountMode::ProbeUnmounted && unmountLittlefs())
+        mFreeMem = 0;
 }
 
 // Вспомогательная функция для рекурсивного обхода
@@ -281,6 +327,9 @@ void CLittlefsSystem::removeDir(const std::string &path)
 
 bool CLittlefsSystem::endTransaction(bool log)
 {
+    if (mountMode != MountMode::Runtime)
+        return false;
+
     const char *root = "/spiffs";
     const char *marker = "/spiffs/$";
     bool res = false;
@@ -330,6 +379,9 @@ bool CLittlefsSystem::endTransaction(bool log)
  */
 bool CLittlefsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t size)
 {
+    if (mountMode != MountMode::Runtime)
+        return false;
+
     // Notify handlers about start of operation
     writeEvent(true);
 
@@ -373,6 +425,9 @@ bool CLittlefsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t 
  */
 uint16_t CLittlefsSystem::clearDir(const char *dirName)
 {
+    if (mountMode != MountMode::Runtime)
+        return 0;
+
     uint16_t res = 0;     // Counter for successfully cleared files
     struct dirent *entry; // Pointer to directory entry
     DIR *dp;              // Pointer to directory descriptor
@@ -456,6 +511,18 @@ void CLittlefsSystem::command(json &cmd, json &answer)
     if (cmd.contains("spiffs") && cmd["spiffs"].is_object())
     {
         answer["spiffs"] = json::object();
+        if (mountMode != MountMode::Runtime)
+        {
+            const auto &request = cmd["spiffs"];
+            for (const char *key : {"rm", "trans", "old", "new", "wr", "ct", "at"})
+            {
+                if (request.contains(key))
+                {
+                    answer["spiffs"]["error"] = "LittleFS is read-only during OTA trial";
+                    return;
+                }
+            }
+        }
 
         // Command to get list of files in directory
         if (cmd["spiffs"].contains("ls") && cmd["spiffs"]["ls"].is_string())

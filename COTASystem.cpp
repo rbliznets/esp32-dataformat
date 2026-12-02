@@ -8,6 +8,7 @@
 
 #include "COTASystem.h"
 #include "esp_log.h"
+#include <atomic>
 #include <string.h>
 
 static const char *TAG = "ota"; ///< Tag for logging
@@ -56,83 +57,107 @@ void COTASystem::removeWriteEvent(onWriteEvent *event)
                   { return item == event; });
 }
 
-esp_ota_handle_t COTASystem::update_handle = 0;     ///< Handle of current OTA update
-int COTASystem::offset = 0;                         ///< Current offset during write process
-esp_timer_handle_t COTASystem::mConfirmTimer = nullptr; ///< Confirmation watchdog timer
+esp_timer_handle_t COTASystem::mConfirmTimer = nullptr;
 
-/**
- * @brief Confirmation watchdog callback
- *
- * Fires if app_main() didn't call confirmFirmware() within OTA_CONFIRM_TIMEOUT_MS
- * (e.g. hung during diagnostics/init). Rolls back to the previous firmware instead
- * of leaving the device stuck in ESP_OTA_IMG_PENDING_VERIFY indefinitely.
- * Must not touch mConfirmTimer here - deleting a timer from its own callback is unsafe.
- */
-void COTASystem::onConfirmTimeout(void *arg)
+namespace
 {
-    ESP_LOGE(TAG, "Firmware not confirmed within %d ms! Start rollback to the previous version ...", OTA_CONFIRM_TIMEOUT_MS);
-    esp_ota_mark_app_invalid_rollback_and_reboot(); // Rollback to previous version
-}
+    enum class TrialState { Inactive, Pending, Resolving, Confirmed, Failed };
+    std::atomic<TrialState> trialState{TrialState::Inactive};
 
-/**
- * @brief Initialize OTA system
- * @return true if firmware confirmation is required, false otherwise
- *
- * Checks current firmware partition state and determines if new image
- * confirmation is required after reboot. If confirmation is required, arms a
- * watchdog that rolls back the firmware if confirmFirmware() is never reached.
- */
-bool COTASystem::init()
-{
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    ESP_LOGI(TAG, "Running partition: %s", running->label); ///< Output current partition info
-    esp_ota_img_states_t ota_state;
-    if ((esp_ota_get_state_partition(running, &ota_state) == ESP_OK) && (ota_state == ESP_OTA_IMG_PENDING_VERIFY))
+    bool claimTrial()
     {
-        const esp_timer_create_args_t timer_args = {
-            .callback = &onConfirmTimeout,
-            .arg = nullptr,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "ota_confirm_wdt"};
-        if (esp_timer_create(&timer_args, &mConfirmTimer) == ESP_OK)
-        {
-            esp_timer_start_once(mConfirmTimer, (uint64_t)OTA_CONFIRM_TIMEOUT_MS * 1000);
-        }
-        else
-        {
-            ESP_LOGE(TAG, "Failed to create confirmation watchdog timer");
-        }
-        return true;
+        auto expected = TrialState::Pending;
+        return trialState.compare_exchange_strong(expected, TrialState::Resolving);
     }
-    return false;
+
+    // ESP-IDF marks the *active otadata record*. Before every attempt, make sure
+    // it still belongs to the running trial; a flash error may have lost that record.
+    bool trialSelected()
+    {
+        const auto *running = esp_ota_get_running_partition();
+        esp_ota_img_states_t state;
+        return running == esp_ota_get_boot_partition() &&
+               esp_ota_get_state_partition(running, &state) == ESP_OK &&
+               state == ESP_OTA_IMG_PENDING_VERIFY;
+    }
+
+    esp_err_t rollbackTrial()
+    {
+        esp_err_t err = ESP_ERR_INVALID_STATE;
+        if (trialSelected())
+            err = esp_ota_mark_app_invalid_rollback_and_reboot();
+        // Success is non-returning. On failure keep the application gated: without
+        // a verified fallback a forced restart can lead to a boot loop.
+        ESP_LOGE(TAG, "OTA rollback did not reboot (%s); normal startup inhibited", esp_err_to_name(err));
+        trialState.store(TrialState::Failed);
+        return err == ESP_OK ? ESP_FAIL : err;
+    }
 }
 
-/**
- * @brief Confirm or rollback firmware
- * @param ok true to confirm current firmware, false to rollback
- *
- * Confirms successful operation of new firmware or initiates rollback to previous version.
- * Disarms the confirmation watchdog started by init(), if any.
- */
-void COTASystem::confirmFirmware(bool ok)
+void COTASystem::onConfirmTimeout(void *)
 {
+    if (claimTrial())
+    {
+        ESP_LOGE(TAG, "Firmware not confirmed within %d ms; attempting rollback", OTA_CONFIRM_TIMEOUT_MS);
+        rollbackTrial();
+    }
+}
+
+esp_err_t COTASystem::init(bool &pending)
+{
+    pending = false;
+    const auto *running = esp_ota_get_running_partition();
+    ESP_LOGI(TAG, "Running partition: %s", running->label);
+    esp_ota_img_states_t state;
+    esp_err_t err = esp_ota_get_state_partition(running, &state);
+    if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_NOT_SUPPORTED)
+        return ESP_OK; // Fresh serial install / factory app has no trial record.
+    if (err != ESP_OK || state != ESP_OTA_IMG_PENDING_VERIFY)
+        return err;
+
+    pending = true;
+    trialState.store(TrialState::Pending);
+    const esp_timer_create_args_t timerArgs = {
+        .callback = &onConfirmTimeout,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "ota_confirm_wdt",
+        .skip_unhandled_events = false};
+    err = esp_timer_create(&timerArgs, &mConfirmTimer);
+    if (err == ESP_OK)
+        err = esp_timer_start_once(mConfirmTimer, (uint64_t)OTA_CONFIRM_TIMEOUT_MS * 1000);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Cannot arm OTA confirmation deadline (%s)", esp_err_to_name(err));
+    return err;
+}
+
+esp_err_t COTASystem::confirmFirmware(bool ok)
+{
+    // The timeout and the main task must never update otadata concurrently.
+    if (!claimTrial())
+        return ESP_ERR_INVALID_STATE;
     if (mConfirmTimer != nullptr)
     {
-        esp_timer_stop(mConfirmTimer); // Может быть уже не активен (истёк), это ок
-        esp_timer_delete(mConfirmTimer);
+        esp_err_t err = esp_timer_stop_blocking(mConfirmTimer, portMAX_DELAY);
+        if (err == ESP_OK)
+            err = esp_timer_delete(mConfirmTimer);
+        if (err != ESP_OK)
+            ESP_LOGE(TAG, "Cannot release OTA confirmation timer (%s)", esp_err_to_name(err));
         mConfirmTimer = nullptr;
     }
+    if (!ok)
+        return rollbackTrial();
 
-    if (ok)
+    const esp_err_t err = trialSelected() ? esp_ota_mark_app_valid_cancel_rollback() : ESP_ERR_INVALID_STATE;
+    if (err != ESP_OK)
     {
-        ESP_LOGI(TAG, "Firmware confirmed");
-        esp_ota_mark_app_valid_cancel_rollback(); // Confirm current firmware
+        ESP_LOGE(TAG, "Cannot confirm OTA firmware (%s); attempting rollback", esp_err_to_name(err));
+        rollbackTrial();
+        return err;
     }
-    else
-    {
-        ESP_LOGE(TAG, "Diagnostics failed! Start rollback to the previous version ...");
-        esp_ota_mark_app_invalid_rollback_and_reboot(); // Rollback to previous version
-    }
+    trialState.store(TrialState::Confirmed);
+    ESP_LOGI(TAG, "Firmware confirmed");
+    return ESP_OK;
 }
 
 /**
@@ -142,237 +167,225 @@ void COTASystem::confirmFirmware(bool ok)
  */
 void COTASystem::abort()
 {
-    if (update_handle != 0)
-    {
-        esp_ota_abort(update_handle);
-        update_handle = 0;
-        offset = 0;
-    }
+    if (mTransfer.state == TransferState::Staged)
+        return; // No live handle; keep the selected image protected until reboot.
+    if (mTransfer.state == TransferState::Writing)
+        esp_ota_abort(mTransfer.handle);
+    mTransfer = {};
 }
 
-/**
- * @brief Process OTA update commands via JSON
- * @param cmd JSON command with OTA parameters
- * @param answer JSON response with operation results
- *
- * Processes step-by-step OTA update via JSON commands.
- * Supports modes: "begin" (start), "end" (finish) and data transfer.
- */
+COTASystem::Transfer COTASystem::mTransfer{};
+
+bool COTASystem::append(const uint8_t *data, size_t size, json &result)
+{
+    // Ready is a logical begin; don't open/erase flash until there is valid data.
+    if (mTransfer.state == TransferState::Ready)
+    {
+        const auto *partition = esp_ota_get_next_update_partition(nullptr);
+        if (partition == nullptr)
+        {
+            ESP_LOGE(TAG, "update partition failed");
+            abort();
+            result["error"] = "update partition failed";
+            return false;
+        }
+        if (size > partition->size)
+        {
+            result["error"] = "data exceeds update partition";
+            return false;
+        }
+        esp_ota_handle_t handle = 0;
+        const auto err = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
+            abort(); // Still Ready; there is no valid SDK handle to abort.
+            result["error"] = "esp_ota_begin failed";
+            return false;
+        }
+        mTransfer.state = TransferState::Writing;
+        mTransfer.handle = handle;
+        mTransfer.partition = partition;
+    }
+
+    if (size > mTransfer.partition->size - mTransfer.offset)
+    {
+        result["error"] = "data exceeds update partition";
+        return false;
+    }
+    const auto err = esp_ota_write(mTransfer.handle, data, size);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
+        abort();
+        result["error"] = "esp_ota_write failed";
+        return false;
+    }
+    mTransfer.offset += size;
+    return true;
+}
+
+bool COTASystem::finish(json &result)
+{
+    const auto transfer = mTransfer;
+    auto err = esp_ota_end(transfer.handle);
+    mTransfer = {}; // esp_ota_end consumes the handle even if validation fails.
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "esp_ota_end failed (%s)", esp_err_to_name(err));
+        result["error"] = "esp_ota_end failed";
+        return false;
+    }
+
+    err = esp_ota_set_boot_partition(transfer.partition);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)", esp_err_to_name(err));
+        result["error"] = "esp_ota_set_boot_partition failed";
+        return false;
+    }
+
+    mTransfer.state = TransferState::Staged;
+    mTransfer.offset = transfer.offset;
+    result["offset"] = mTransfer.offset;
+    result["mode"] = "end";
+    return true;
+}
+
+static int hexNibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+/** @brief Process standalone begin/end and optional data in OTA JSON commands. */
 void COTASystem::command(json &cmd, json &answer)
 {
-    if (cmd.contains("ota") && cmd["ota"].is_object())
+    if (!cmd.contains("ota"))
+        return;
+
+    const auto &request = cmd["ota"];
+    auto &result = answer["ota"] = json::object();
+    if (!request.is_object())
     {
-        answer["ota"] = json::object();
-        esp_err_t err;
-        std::string str;
-        bool end = false;
+        result["error"] = "wrong format";
+        return;
+    }
 
-        // Check operation mode
-        if (cmd["ota"].contains("mode") && cmd["ota"]["mode"].is_string())
+    const auto mode = request.find("mode");
+    const bool begin = mode != request.end() && *mode == "begin";
+    const bool end = mode != request.end() && *mode == "end";
+    const auto hex = request.find("data");
+    const bool hasData = hex != request.end();
+    const auto position = request.find("offset");
+    const bool hasOffset = position != request.end();
+    if ((mode != request.end() && !begin && !end) || (!begin && !end && !hasData) ||
+        (hasData && !hex->is_string()) || (hasOffset && !hasData))
+    {
+        result["error"] = "wrong format";
+        return;
+    }
+
+    // Validate the complete request before replacing a session or touching flash.
+    if (hasOffset && (!position->is_number_integer() ||
+                      (!position->is_number_unsigned() && position->get<int64_t>() < 0)))
+    {
+        result["error"] = "invalid offset";
+        return;
+    }
+    std::vector<uint8_t> data;
+    if (hasData)
+    {
+        const auto &str = hex->get_ref<const std::string &>();
+        if (str.empty() || str.size() % 2 != 0)
         {
-            str = cmd["ota"]["mode"].template get<std::string>();
-            if (str == "begin")
-            {
-                abort(); // Start new update - abort previous
-            }
-            else if (str == "end")
-            {
-                end = true; // End update flag
-            }
+            result["error"] = "invalid hex data";
+            return;
         }
-
-        // Process data for writing
-        if (cmd["ota"].contains("data") && cmd["ota"]["data"].is_string())
+        data.resize(str.size() / 2);
+        for (size_t i = 0; i < data.size(); ++i)
         {
-            // Convert HEX string to binary data
-            std::string hexString = cmd["ota"]["data"].template get<std::string>();
-            std::vector<uint8_t> data(hexString.length() / 2);
-            for (size_t i = 0; i < hexString.length(); i += 2)
+            const int high = hexNibble(str[2 * i]);
+            const int low = hexNibble(str[2 * i + 1]);
+            if (high < 0 || low < 0)
             {
-                std::string byteStr = hexString.substr(i, 2);
-                try
-                {
-                    // Convert two-character HEX string to byte
-                    uint8_t byteValue = static_cast<uint8_t>(std::stoi(byteStr, nullptr, 16));
-                    data[i >> 1] = byteValue;
-                }
-                catch (const std::invalid_argument &e)
-                {
-                    answer["ota"]["error"] = "Invalid hex character in string: " + byteStr;
-                    return;
-                }
-                catch (const std::out_of_range &e)
-                {
-                    answer["ota"]["error"] = "Hex value out of range for uint8_t: " + byteStr;
-                    return;
-                }
-            }
-
-            writeEvent(true); // Notify about write start
-
-            const esp_partition_t *update_partition;
-            // Initialize OTA update if this is first data block
-            if (update_handle == 0)
-            {
-                update_partition = esp_ota_get_next_update_partition(nullptr);
-                if (update_partition == nullptr)
-                {
-                    writeEvent(false);
-                    ESP_LOGE(TAG, "update partition failed");
-                    answer["ota"]["error"] = "update partition failed";
-                    return;
-                }
-                err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle);
-                if (err != ESP_OK)
-                {
-                    ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
-                    esp_ota_abort(update_handle);
-                    update_handle = 0;
-                    writeEvent(false);
-                    answer["ota"]["error"] = "esp_ota_begin failed";
-                    return;
-                }
-            }
-
-            // Write data
-            err = esp_ota_write(update_handle, (const void *)data.data(), data.size());
-            if (err != ESP_OK)
-            {
-                ESP_LOGE(TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
-                abort();
-                writeEvent(false);
-                answer["ota"]["error"] = "esp_ota_write failed";
+                result["error"] = "invalid hex data";
                 return;
             }
-            offset += data.size(); // Update offset
-
-            // If this is last data block - finish update
-            if (end)
-            {
-                err = esp_ota_end(update_handle);
-                if (err != ESP_OK)
-                {
-                    ESP_LOGE(TAG, "esp_ota_end failed (%s)", esp_err_to_name(err));
-                    abort();
-                    writeEvent(false);
-                    answer["ota"]["error"] = "esp_ota_end failed";
-                    return;
-                }
-
-                update_partition = esp_ota_get_next_update_partition(nullptr);
-                if (update_partition == nullptr)
-                {
-                    writeEvent(false);
-                    ESP_LOGE(TAG, "update partition failed");
-                    answer["ota"]["error"] = "update partition failed";
-                    offset = 0;
-                    update_handle = 0;
-                    return;
-                }
-
-                // Set new partition as boot partition
-                err = esp_ota_set_boot_partition(update_partition);
-                if (err != ESP_OK)
-                {
-                    writeEvent(false);
-                    ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)!", esp_err_to_name(err));
-                    answer["ota"]["error"] = "esp_ota_set_boot_partition failed";
-                    offset = 0;
-                    update_handle = 0;
-                    return;
-                }
-
-                writeEvent(false); // Notify about write end
-                answer["ota"]["offset"] = offset;
-                answer["ota"]["mode"] = "end";
-                offset = 0;
-                update_handle = 0;
-            }
-            else
-            {
-                writeEvent(false); // Notify about current write portion end
-                answer["ota"]["offset"] = offset;
-            }
+            data[i] = static_cast<uint8_t>((high << 4) | low);
         }
+    }
+
+    if (mTransfer.state == TransferState::Staged)
+    {
+        result["offset"] = mTransfer.offset;
+        if (end && !hasData)
+            result["mode"] = "end"; // A caller can recover a lost final acknowledgement.
+        else
+            result["error"] = "firmware already staged";
+        return;
+    }
+    if (!begin && (mTransfer.state == TransferState::Idle ||
+                   (end && !hasData && mTransfer.state == TransferState::Ready)))
+    {
+        result["error"] = "not started";
+        return;
+    }
+    const size_t expectedOffset = begin ? 0 : mTransfer.offset;
+    if (hasOffset && position->get<uint64_t>() != expectedOffset)
+    {
+        result["error"] = "offset mismatch";
+        result["offset"] = expectedOffset;
+        return;
+    }
+
+    if (begin)
+    {
+        abort();
+        mTransfer.state = TransferState::Ready;
+        if (!hasData)
+        {
+            result["mode"] = "begin";
+            return;
+        }
+    }
+
+    writeEvent(true);
+    if (!hasData || append(data.data(), data.size(), result))
+    {
+        if (end)
+            finish(result);
         else
         {
-            answer["ota"]["error"] = "wrong format";
+            if (begin)
+                result["mode"] = "begin";
+            result["offset"] = mTransfer.offset;
         }
     }
+    writeEvent(false);
 }
 
-/**
- * @brief Perform OTA update from data buffer
- * @param data Pointer to firmware data buffer
- * @param size Data size in bytes
- * @return JSON string with operation result
- *
- * Performs complete OTA update from passed data buffer.
- * Used for update from pre-loaded buffer.
- */
-std::string COTASystem::update(uint8_t *data, uint32_t size)
+/** @brief Stage an entire firmware image from a preloaded buffer. */
+json COTASystem::update(const uint8_t *data, uint32_t size)
 {
-    std::string answer;
-    writeEvent(true); // Notify about OTA start
-    abort();          // Abort previous update if exists
+    if (data == nullptr || size == 0)
+        return {{"error", "empty firmware buffer"}};
+    if (mTransfer.state == TransferState::Staged)
+        return {{"error", "firmware already staged"}};
 
-    // Get next available partition for update
-    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(nullptr);
-    if (update_partition == nullptr)
-    {
-        writeEvent(false);
-        ESP_LOGE(TAG, "update partition failed");
-        answer = "\"error\":\"update partition failed\"";
-        return answer;
-    }
-
-    // Start OTA update process
-    esp_err_t err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle);
-    if (err != ESP_OK)
-    {
-        esp_ota_abort(update_handle);
-        writeEvent(false);
-        ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
-        update_handle = 0;
-        answer = "\"error\":\"esp_ota_begin failed\"";
-        return answer;
-    }
-
-    // Write all data
-    err = esp_ota_write(update_handle, data, size);
-    if (err != ESP_OK)
-    {
-        abort();
-        writeEvent(false);
-        ESP_LOGE(TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
-        answer += "\"error\":\"esp_ota_write failed\"";
-        return answer;
-    }
-
-    // Finish write process
-    err = esp_ota_end(update_handle);
-    if (err != ESP_OK)
-    {
-        abort();
-        writeEvent(false);
-        ESP_LOGE(TAG, "esp_ota_end failed (%s)", esp_err_to_name(err));
-        answer += "\"error\":\"esp_ota_end failed\"}";
-        return answer;
-    }
-
-    // Set new partition as boot partition
-    err = esp_ota_set_boot_partition(update_partition);
-    if (err != ESP_OK)
-    {
-        writeEvent(false);
-        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)!", esp_err_to_name(err));
-        answer += "\"error\":\"esp_ota_set_boot_partition failed\"";
-        update_handle = 0;
-        return answer;
-    }
-
-    writeEvent(false); // Notify about OTA end
-    update_handle = 0; // Reset handle
-    answer = "\"ok\":\"firmware was saved\"";
-    return answer;
+    auto result = json::object();
+    writeEvent(true);
+    abort();
+    mTransfer.state = TransferState::Ready;
+    if (!append(data, size, result))
+        abort(); // A failed buffer update never leaves a stream armed.
+    else if (finish(result))
+        result = {{"ok", "firmware was saved"}};
+    writeEvent(false);
+    return result;
 }

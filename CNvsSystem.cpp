@@ -8,9 +8,12 @@
 
 #include "CNvsSystem.h"
 #include "esp_log.h"
+#include <algorithm>
 #include <cstdio>
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "esp_partition.h"
+#include "esp_rom_crc.h"
 #include "esp_system.h"
 
 static const char *TAG = "nvs";
@@ -23,6 +26,88 @@ bool CNvsSystem::nvs2_lock = true;
 // Need to include headers for templates
 #include <type_traits>
 #include <cstring>
+
+namespace
+{
+// The boot probe runs before other tasks and keeps the runtime API disabled until init().
+bool probeOnly = false;
+
+// ESP-IDF NVS on-flash page header layout (nvs_page.hpp / nvs_constants.h).
+// Raw reads inspect only storage structure and never try to repair it.
+constexpr size_t nvsPageSize = 4096;
+constexpr size_t nvsHeaderSize = 32;
+constexpr size_t nvsPageVersionOffset = 8;
+constexpr uint8_t nvsPageVersion = 0xfe; // Version numbers decrease on disk.
+constexpr uint32_t nvsPageEmpty = 0xffffffff;
+constexpr uint32_t nvsPageActive = 0xfffffffe;
+constexpr uint32_t nvsPageFull = 0xfffffffc;
+constexpr uint32_t nvsPageFreeing = 0xfffffff8;
+
+esp_err_t probePartition(const char *label)
+{
+	const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, label);
+	if (partition == nullptr)
+		return ESP_ERR_NVS_PART_NOT_FOUND;
+	if (partition->size < 3 * nvsPageSize || partition->size % nvsPageSize != 0)
+		return ESP_ERR_INVALID_SIZE;
+	if (partition->encrypted || partition->readonly)
+		return ESP_ERR_NOT_SUPPORTED; // Normal runtime expects writable NVS partitions, without flash-encryption flags.
+
+	size_t empty = 0, active = 0, freeing = 0;
+	alignas(uint32_t) uint8_t block[128];
+	for (size_t page = 0; page < partition->size; page += nvsPageSize)
+	{
+		esp_err_t err = esp_partition_read_raw(partition, page, block, sizeof(block));
+		if (err != ESP_OK)
+			return err;
+
+		uint32_t state;
+		std::memcpy(&state, block, sizeof(state));
+		if (state != nvsPageEmpty)
+		{
+			// CRC covers the sequence, version and reserved bytes, not the mutable state.
+			constexpr size_t crcOffset = nvsHeaderSize - sizeof(uint32_t);
+			constexpr size_t crcStart = sizeof(state);
+			uint32_t storedCrc;
+			std::memcpy(&storedCrc, block + crcOffset, sizeof(storedCrc));
+			if (storedCrc != esp_rom_crc32_le(0xffffffff, block + crcStart, crcOffset - crcStart))
+				return ESP_ERR_NVS_INVALID_STATE;
+			if (block[nvsPageVersionOffset] < nvsPageVersion)
+				return ESP_ERR_NVS_NEW_VERSION_FOUND;
+			if (state == nvsPageActive)
+				++active;
+			else if (state == nvsPageFreeing)
+				++freeing;
+			else if (state != nvsPageFull)
+				return ESP_ERR_NVS_INVALID_STATE;
+		}
+		else
+		{
+			++empty;
+		}
+
+		// An erased header alone isn't sufficient: SDK init may reclaim a page
+		// with an erased header but some programmed data. Don't accept that as empty.
+		for (size_t offset = 0; offset < nvsPageSize; offset += sizeof(block))
+		{
+			if (offset != 0)
+			{
+				err = esp_partition_read_raw(partition, page + offset, block, sizeof(block));
+				if (err != ESP_OK)
+					return err;
+			}
+			if (state == nvsPageEmpty && !std::all_of(block, block + sizeof(block), [](uint8_t byte) { return byte == 0xff; }))
+				return ESP_ERR_NVS_INVALID_STATE;
+		}
+	}
+
+	if (active > 1 || freeing > 1)
+		return ESP_ERR_NVS_INVALID_STATE;
+	// Runtime init may recover a full partition with interrupted compaction. A
+	// trial cannot run that recovery and intentionally requires an erased reserve.
+	return empty > 0 ? ESP_OK : ESP_ERR_NVS_NO_FREE_PAGES;
+}
+} // namespace
 
 // === Special functions for strings and blob ===
 
@@ -106,6 +191,9 @@ bool CNvsSystem::writeBlobToNamespace(const char *ns, const std::string &key, co
  */
 uint16_t CNvsSystem::saveString(const std::string &name, const std::string &value, uint16_t mode)
 {
+	if (probeOnly)
+		return NVS_NONE;
+
 	if ((mode & NVS_MAIN) != 0)
 	{
 		if (!writeStringToNamespace("nvs", name, value))
@@ -139,6 +227,9 @@ uint16_t CNvsSystem::saveString(const std::string &name, const std::string &valu
  */
 uint16_t CNvsSystem::saveBlob(const std::string &name, const uint8_t *data, size_t length, uint16_t mode)
 {
+	if (probeOnly)
+		return NVS_NONE;
+
 	if ((mode & NVS_MAIN) != 0)
 	{
 		if (!writeBlobToNamespace("nvs", name, data, length))
@@ -170,6 +261,9 @@ uint16_t CNvsSystem::saveBlob(const std::string &name, const uint8_t *data, size
  */
 uint16_t CNvsSystem::restoreString(const std::string &name, std::string &value, bool copy)
 {
+	if (probeOnly)
+		return NVS_NONE;
+
 	nvs_handle_t nvs_handle;
 	esp_err_t err;
 
@@ -226,6 +320,9 @@ uint16_t CNvsSystem::restoreString(const std::string &name, std::string &value, 
  */
 uint16_t CNvsSystem::restoreBlob(const std::string &name, std::vector<uint8_t> &data, bool copy)
 {
+	if (probeOnly)
+		return NVS_NONE;
+
 	nvs_handle_t nvs_handle;
 	esp_err_t err;
 
@@ -380,6 +477,9 @@ bool CNvsSystem::writeValueToNamespace(const char *ns, const std::string &key, T
 template <typename T>
 uint16_t CNvsSystem::saveValue(const std::string &name, T value, uint16_t mode)
 {
+	if (probeOnly)
+		return NVS_NONE;
+
 	if ((mode & NVS_MAIN) != 0)
 	{
 		if (!writeValueToNamespace("nvs", name, value))
@@ -412,6 +512,9 @@ uint16_t CNvsSystem::saveValue(const std::string &name, T value, uint16_t mode)
 template <typename T>
 uint16_t CNvsSystem::restoreValue(const std::string &name, T &value, bool copy)
 {
+	if (probeOnly)
+		return NVS_NONE;
+
 	nvs_handle_t nvs_handle;
 	esp_err_t err;
 
@@ -566,6 +669,24 @@ uint16_t CNvsSystem::restore(const std::string &name, int64_t &value, bool copy)
 uint16_t CNvsSystem::restore(const std::string &name, float &value, bool copy) { return restoreValue(name, value, copy); }
 uint16_t CNvsSystem::restore(const std::string &name, double &value, bool copy) { return restoreValue(name, value, copy); }
 
+bool CNvsSystem::probe()
+{
+	probeOnly = true;
+	// NVS_READONLY applies only after init. The SDK's normal init may repair
+	// pages/items on writable partitions before returning, even on failure.
+	bool ok = true;
+	for (const char *label : {"nvs", "nvs2"})
+	{
+		const esp_err_t err = probePartition(label);
+		if (err != ESP_OK)
+		{
+			ESP_LOGE(TAG, "NVS probe of %s failed: %s", label, esp_err_to_name(err));
+			ok = false;
+		}
+	}
+	return ok;
+}
+
 /**
  * @brief Initialize NVS (Non-Volatile Storage) memory
  * @return true if initialization is successful, false in case of error
@@ -573,12 +694,13 @@ uint16_t CNvsSystem::restore(const std::string &name, double &value, bool copy) 
  * Function initializes NVS memory for main partition and additional partition "nvs2".
  * Performs memory cleanup if initialization errors are detected.
  */
-bool CNvsSystem::init()
+bool CNvsSystem::init(bool allowErase)
 {
+	probeOnly = false; // Trial callers may enter ordinary initialization only after mark VALID.
 	esp_err_t err = nvs_flash_init();
 
-	// Check if main NVS partition needs cleanup
-	if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND)
+	// Never use the destructive fallback while activating a freshly confirmed image.
+	if (allowErase && (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND))
 	{
 		ESP_LOGW(TAG, "nvs_flash_erase (%d)", err);
 		ESP_ERROR_CHECK(nvs_flash_erase());
@@ -589,7 +711,7 @@ bool CNvsSystem::init()
 	{
 		// Initialize additional NVS partition "nvs2"
 		err = nvs_flash_init_partition("nvs2");
-		if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND)
+		if (allowErase && (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND))
 		{
 			ESP_LOGW(TAG, "nvs_flash_erase (%d)", err);
 			ESP_ERROR_CHECK(nvs_flash_erase_partition("nvs2"));
@@ -637,6 +759,11 @@ void CNvsSystem::command(json &cmd, json &answer)
 {
 	if (cmd.contains("nvs"))
 	{
+		if (probeOnly)
+		{
+			answer["nvs"]["error"] = "NVS unavailable during OTA trial";
+			return;
+		}
 		// Clear NVS memory command
 		if (cmd["nvs"].contains("clear"))
 		{

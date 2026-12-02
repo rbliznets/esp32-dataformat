@@ -107,6 +107,15 @@ public:
 	static bool isNvs2Lock(){return ((!nvs2) || nvs2_lock);};
 
 	/**
+	 * @brief Check both NVS partitions without initializing or changing flash.
+	 *
+	 * Performs a conservative page-level check (not a check of all stored keys).
+	 * Call during single-threaded OTA trial startup. Normal reads and writes remain
+	 * disabled after a probe, even on failure; call init() only after OTA validation.
+	 */
+	static bool probe();
+
+	/**
 	 * @brief Initialize NVS memory.
 	 *
 	 * Performs initialization of main NVS partition and additional "nvs2" partition.
@@ -114,7 +123,7 @@ public:
 	 *
 	 * @return true if initialization is successful, false in case of error.
 	 */
-	static bool init();
+	static bool init(bool allowErase = true);
 
 	/**
 	 * @brief Deinitialize NVS memory.

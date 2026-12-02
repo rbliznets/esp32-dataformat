@@ -30,30 +30,35 @@ protected:
   static std::list<onWriteEvent *> mWriteQueue; ///< Queue of callback functions for OTA process notification
   static void writeEvent(bool lock);         ///< Call all callback functions from queue
 
-  static esp_ota_handle_t update_handle; ///< Handle of current OTA update process
-  static int offset;                     ///< Current offset during data write process
+  enum class TransferState { Idle, Ready, Writing, Staged };
+  struct Transfer
+  {
+    TransferState state = TransferState::Idle;
+    esp_ota_handle_t handle = 0;
+    const esp_partition_t *partition = nullptr;
+    size_t offset = 0;
+  };
+  static Transfer mTransfer;
+  static bool append(const uint8_t *data, size_t size, json &result);
 
   static esp_timer_handle_t mConfirmTimer; ///< Watchdog: rolls back if firmware isn't confirmed in time after OTA
   static void onConfirmTimeout(void *arg); ///< Callback: firmware wasn't confirmed in time - roll back and reboot
 
-public:
-  /// Initialize OTA system.
-  /*!
-    Checks current firmware partition state and determines if update confirmation is needed.
-    \return true if new firmware confirmation is required, false otherwise.
-  */
-  static bool init();
+  /// Validate the image and select the saved OTA partition as the boot partition.
+  static bool finish(json &result);
 
-  /// Confirm or rollback firmware.
-  /*!
-    Confirms successful operation of new firmware or initiates rollback to previous version.
-    \param ok true to confirm current firmware (default), false to rollback.
-  */
-  static void confirmFirmware(bool ok = true);
+public:
+  /// Detect trial boot and arm its deadline. On a timer error pending is still true;
+  /// the caller must request rollback rather than starting normal operation.
+  static esp_err_t init(bool &pending);
+
+  /// Resolve a trial from a task context, exactly once (including the timeout).
+  /// Only ESP_OK from confirmFirmware(true) permits normal startup. Successful rollback reboots.
+  static esp_err_t confirmFirmware(bool ok = true);
 
   /// Abort current OTA update process.
   /*!
-    Emergency terminates current OTA update process and resets state.
+    Cancels an open transfer; a successfully staged image remains selected.
   */
   static void abort();
 
@@ -63,6 +68,7 @@ public:
    * Supported commands:
    * - "mode": operation mode ("begin", "end")
    * - "data": HEX string with firmware data
+   * - "offset": optional byte position to verify before writing data
    *
    * @param cmd JSON object with OTA update commands (key "ota" at root)
    * @param[out] answer JSON object with command execution results.
@@ -76,9 +82,9 @@ public:
 
     \param data Pointer to firmware data buffer
     \param size Data size in bytes
-    \return JSON string with operation result ("ok" or "error").
+    \return JSON object with operation result ("ok" or "error").
   */
-  static std::string update(uint8_t *data, uint32_t size);
+  static json update(const uint8_t *data, uint32_t size);
 
   /// Add callback function for OTA process notification.
   /*!

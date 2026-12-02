@@ -44,6 +44,16 @@ protected:
 
 public:
     /*!
+     * @brief Mount LittleFS read-only for an OTA trial.
+     *
+     * Checks mount and partition information without formatting or recovering
+     * transactions. On success, /spiffs remains mounted for read-only diagnostics.
+     * Close any open files and call init() only after OTA validation to remount
+     * for normal operation. Call from single-threaded startup.
+     */
+    static bool probe();
+
+    /*!
      * @brief Initialize LittleFS file system
      * @param check File system integrity check flag (default false)
      * @return true - if initialization was successful, otherwise false
@@ -54,7 +64,7 @@ public:
      * \note When check=true may cause Watchdog timeout due to long operation
      * \warning Formatting will result in loss of all data in file system
      */
-    static bool init(bool check = false);
+    static bool init(bool check = false, bool allowFormat = true);
 
     /*!
      * @brief Free file system resources
