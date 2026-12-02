@@ -8,6 +8,8 @@
 
 #include "COTASystem.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include <algorithm>
 #include <atomic>
 #include <string.h>
 
@@ -64,6 +66,39 @@ namespace
     enum class TrialState { Inactive, Pending, Resolving, Confirmed, Failed };
     std::atomic<TrialState> trialState{TrialState::Inactive};
 
+    bool isOtaSlot(const esp_partition_t *part)
+    {
+        return part->type == ESP_PARTITION_TYPE_APP &&
+               part->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
+               part->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX;
+    }
+
+    // The IDF reports NOT_FOUND for both absent OTA records and a failed
+    // otadata mmap. Use a different access path and check the entire partition
+    // before allowing a serial-installed OTA slot to boot without validation.
+    esp_err_t verifyEmptyOtaData()
+    {
+        const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+        if (part == nullptr)
+            return ESP_ERR_NOT_FOUND;
+        if (part->erase_size == 0 || part->size / part->erase_size < 2 || part->size % part->erase_size != 0)
+            return ESP_ERR_INVALID_SIZE;
+
+        const size_t length = part->size;
+        bool empty = true;
+        alignas(uint32_t) uint8_t bytes[128];
+        for (size_t offset = 0; offset < length; )
+        {
+            const size_t count = std::min(sizeof(bytes), length - offset);
+            const auto err = esp_partition_read_raw(part, offset, bytes, count);
+            if (err != ESP_OK)
+                return err;
+            empty &= std::all_of(bytes, bytes + count, [](uint8_t byte) { return byte == 0xff; });
+            offset += count;
+        }
+        return empty ? ESP_OK : ESP_ERR_INVALID_STATE;
+    }
+
     bool claimTrial()
     {
         auto expected = TrialState::Pending;
@@ -107,13 +142,26 @@ esp_err_t COTASystem::init(bool &pending)
 {
     pending = false;
     const auto *running = esp_ota_get_running_partition();
+    if (running == nullptr || running->type != ESP_PARTITION_TYPE_APP)
+        return ESP_ERR_INVALID_STATE;
     ESP_LOGI(TAG, "Running partition: %s", running->label);
     esp_ota_img_states_t state;
     esp_err_t err = esp_ota_get_state_partition(running, &state);
-    if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_NOT_SUPPORTED)
-        return ESP_OK; // Fresh serial install / factory app has no trial record.
-    if (err != ESP_OK || state != ESP_OTA_IMG_PENDING_VERIFY)
+    if (err == ESP_ERR_NOT_SUPPORTED && !isOtaSlot(running))
+        return ESP_OK; // A factory/test partition has no OTA state by definition.
+    if (err == ESP_ERR_NOT_FOUND && isOtaSlot(running))
+    {
+        err = verifyEmptyOtaData();
+        if (err != ESP_OK)
+            ESP_LOGE(TAG, "Ambiguous OTA state; normal startup inhibited (%s)", esp_err_to_name(err));
         return err;
+    }
+    if (err != ESP_OK)
+        return err;
+    if (state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED)
+        return ESP_OK;
+    if (state != ESP_OTA_IMG_PENDING_VERIFY)
+        return ESP_ERR_INVALID_STATE;
 
     pending = true;
     trialState.store(TrialState::Pending);

@@ -34,7 +34,7 @@ $initialize = if ($VcVars64) { "call `"$VcVars64`"`r`nif errorlevel 1 exit /b %e
 $batch = @"
 @echo off
 $initialize
-cl.exe /nologo /std:c++20 /EHsc /wd4477 /I"$stubs" /I"$PSScriptRoot" /I"$PSScriptRoot/../stubs" /I"$component/include" /I"$NlohmannInclude" "$component/CNvsSystem.cpp" "$component/CLittlefsSystem.cpp" "$PSScriptRoot/storage_probes.cpp" /Fe:storage_probes.exe
+cl.exe /nologo /std:c++20 /EHsc /wd4477 /I"$stubs" /I"$PSScriptRoot" /I"$PSScriptRoot/../stubs" /I"$component/include" /I"$NlohmannInclude" "$component/CNvsSystem.cpp" "$component/CLittlefsSystem.cpp" "$component/CStorageTrial.cpp" "$PSScriptRoot/storage_probes.cpp" /Fe:storage_probes.exe
 exit /b %errorlevel%
 "@
 $batchPath = Join-Path $build 'compile-host.cmd'

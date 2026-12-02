@@ -10,8 +10,10 @@
 
 #include "CLittlefsSystem.h"
 #include "CJsonReadStream.h"
+#include "CStorageTrial.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
+#include <cerrno>
 #include <cstdio>
 #include <dirent.h>
 #include <string.h>
@@ -20,12 +22,16 @@
 #include <sys\stat.h>
 #include "esp_task_wdt.h"
 #include <filesystem>
+#include <memory>
+#include <new>
+#include <string_view>
+#include <vector>
 
 static const char *TAG = "spiffs"; ///< Tag for logging
 
 namespace
 {
-enum class MountMode { Runtime, ProbeUnmounted, ProbeMounted };
+enum class MountMode { Runtime, ProbeUnmounted, ProbeMounted, TrialMounted };
 MountMode mountMode = MountMode::Runtime;
 esp_partition_t probePartition; // The LittleFS driver retains this descriptor until unmount.
 
@@ -59,6 +65,51 @@ bool mountLittlefs(bool readOnly, bool allowFormat)
     return true;
 }
 
+// Besides the commit marker, the normal boot recovery removes staged files
+// ending in '$' or '!'. Do not let a later transaction apply an old orphan.
+bool hasOnlyCommittedFiles()
+{
+    try
+    {
+        std::vector<std::string> paths{"/spiffs"};
+        while (!paths.empty())
+        {
+            auto path = std::move(paths.back());
+            paths.pop_back();
+            std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), &closedir);
+            if (!dir)
+                return false;
+            while (true)
+            {
+                errno = 0;
+                const auto *entry = readdir(dir.get());
+                if (entry == nullptr)
+                {
+                    if (errno != 0)
+                        return false;
+                    break;
+                }
+                const std::string_view name(entry->d_name);
+                if (name.empty())
+                    return false;
+                if (name == "." || name == "..")
+                    continue;
+                if (name.back() == '$' || name.back() == '!')
+                    return false;
+                if (entry->d_type == DT_DIR)
+                    paths.push_back(path + '/' + entry->d_name);
+                else if (entry->d_type != DT_REG)
+                    return false;
+            }
+        }
+    }
+    catch (const std::bad_alloc &)
+    {
+        return false;
+    }
+    return true;
+}
+
 bool unmountLittlefs()
 {
     const esp_err_t ret = esp_vfs_littlefs_unregister(nullptr);
@@ -67,7 +118,7 @@ bool unmountLittlefs()
         ESP_LOGE(TAG, "Failed to unregister LittleFS (%s)", esp_err_to_name(ret));
         return false;
     }
-    if (mountMode == MountMode::ProbeMounted)
+    if (mountMode == MountMode::ProbeMounted || mountMode == MountMode::TrialMounted)
         mountMode = MountMode::ProbeUnmounted;
     return true;
 }
@@ -164,6 +215,43 @@ bool CLittlefsSystem::probe()
 
     mFreeMem = total - used;
     return true;
+}
+
+bool CLittlefsSystem::prepareTrial()
+{
+    if (!CStorageTrial::clean())
+        return false;
+    if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
+        return false;
+    if (mountMode == MountMode::TrialMounted)
+        return false;
+
+    mountMode = MountMode::ProbeUnmounted;
+    mFreeMem = 0;
+    // Register the real read/write VFS on the real partition. The flash
+    // barrier prevents even internal LittleFS repairs during this mount.
+    if (!mountLittlefs(false, false))
+        return false;
+    mountMode = MountMode::TrialMounted;
+
+    size_t total = 0, used = 0;
+    const auto info = esp_littlefs_info(nullptr, &total, &used);
+    if (info != ESP_OK || used >= total || !CStorageTrial::clean() ||
+        !hasOnlyCommittedFiles() || !CStorageTrial::clean())
+    {
+        ESP_LOGE(TAG, "Trial LittleFS requires recovery or is unavailable");
+        unmountLittlefs();
+        return false;
+    }
+    mFreeMem = total - used;
+    return true;
+}
+
+void CLittlefsSystem::activateTrial()
+{
+    // No allocation, remount, recovery, or flash write after confirmation.
+    if (mountMode == MountMode::TrialMounted)
+        mountMode = MountMode::Runtime;
 }
 
 bool CLittlefsSystem::init(bool check, bool allowFormat)

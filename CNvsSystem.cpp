@@ -7,8 +7,10 @@
 */
 
 #include "CNvsSystem.h"
+#include "CStorageTrial.h"
 #include "esp_log.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -29,8 +31,9 @@ bool CNvsSystem::nvs2_lock = true;
 
 namespace
 {
-// The boot probe runs before other tasks and keeps the runtime API disabled until init().
-bool probeOnly = false;
+// Trial startup keeps public NVS access disabled while the real SDK storage
+// objects are being prepared, and until the image has been confirmed.
+std::atomic_bool probeOnly{false};
 
 // ESP-IDF NVS on-flash page header layout (nvs_page.hpp / nvs_constants.h).
 // Raw reads inspect only storage structure and never try to repair it.
@@ -510,9 +513,9 @@ uint16_t CNvsSystem::saveValue(const std::string &name, T value, uint16_t mode)
  * @return Restore result
  */
 template <typename T>
-uint16_t CNvsSystem::restoreValue(const std::string &name, T &value, bool copy)
+uint16_t CNvsSystem::restoreValue(const std::string &name, T &value, bool copy, bool trialRead)
 {
-	if (probeOnly)
+	if (probeOnly && (!trialRead || copy))
 		return NVS_NONE;
 
 	nvs_handle_t nvs_handle;
@@ -696,10 +699,28 @@ bool CNvsSystem::probe()
  */
 bool CNvsSystem::init(bool allowErase)
 {
-	probeOnly = false; // Trial callers may enter ordinary initialization only after mark VALID.
+	probeOnly = false;
+	return initImpl(allowErase, false);
+}
+
+bool CNvsSystem::prepareTrial()
+{
+	// Keep the public API unavailable. Run the actual writable SDK init with
+	// shared flash guarded at the partition API, including silent SDK repairs.
+	probeOnly = true;
+	return CStorageTrial::clean() && probe() && initImpl(false, true) && CStorageTrial::clean();
+}
+
+void CNvsSystem::activateTrial()
+{
+	probeOnly = false;
+}
+
+bool CNvsSystem::initImpl(bool allowErase, bool trial)
+{
 	esp_err_t err = nvs_flash_init();
 
-	// Never use the destructive fallback while activating a freshly confirmed image.
+	// A trial either prepares the existing data without mutations or rolls back.
 	if (allowErase && (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND))
 	{
 		ESP_LOGW(TAG, "nvs_flash_erase (%d)", err);
@@ -722,7 +743,7 @@ bool CNvsSystem::init(bool allowErase)
 		{
 			nvs2 = true;
 			uint8_t lock = 0;
-			uint16_t res = restore("lock", lock, false); // Don't copy, just read
+			uint16_t res = restoreValue("lock", lock, false, trial); // Don't copy, just read
 			nvs2_lock = ((res != NVS_NONE) && (lock > 0));
 		}
 	}

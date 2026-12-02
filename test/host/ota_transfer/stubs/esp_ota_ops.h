@@ -1,23 +1,14 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-
-using esp_err_t = int;
-constexpr esp_err_t ESP_OK = 0;
-constexpr esp_err_t ESP_FAIL = -1;
-constexpr esp_err_t ESP_ERR_INVALID_STATE = 0x103;
-constexpr esp_err_t ESP_ERR_NOT_FOUND = 0x105;
-constexpr esp_err_t ESP_ERR_NOT_SUPPORTED = 0x106;
+#include "esp_partition.h"
 
 using esp_ota_handle_t = uint32_t;
 constexpr size_t OTA_WITH_SEQUENTIAL_WRITES = static_cast<size_t>(-2);
-struct esp_partition_t
+enum esp_ota_img_states_t
 {
-    uint32_t size;
-    const char *label;
+    ESP_OTA_IMG_NEW, ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_VALID,
+    ESP_OTA_IMG_INVALID, ESP_OTA_IMG_ABORTED, ESP_OTA_IMG_UNDEFINED
 };
-enum esp_ota_img_states_t { ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_VALID };
 
 const char *esp_err_to_name(esp_err_t err);
 const esp_partition_t *esp_ota_get_running_partition();

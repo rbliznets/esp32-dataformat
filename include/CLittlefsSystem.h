@@ -53,6 +53,12 @@ public:
      */
     static bool probe();
 
+    // Prepare the real writable VFS mount while CStorageTrial blocks all
+    // LittleFS flash mutations. Keep this mount: activation is only a mode
+    // switch and never unmounts/reallocates after VALID.
+    static bool prepareTrial();
+    static void activateTrial();
+
     /*!
      * @brief Initialize LittleFS file system
      * @param check File system integrity check flag (default false)

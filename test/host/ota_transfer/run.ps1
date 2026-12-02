@@ -43,7 +43,7 @@ try {
     & $env:ComSpec /d /c "`"$compileCommand`""
     if ($LASTEXITCODE -ne 0) { throw "OTA transfer test compilation failed ($LASTEXITCODE)." }
     foreach ($scenario in @('stream', 'combined-end', 'buffer', 'file-buffer', 'trial-confirm', 'trial-timeout',
-                            'trial-no-timer', 'trial-confirm-error', 'trial-lost-selection')) {
+                            'trial-no-timer', 'trial-confirm-error', 'trial-lost-selection', 'ota-state-not-found')) {
         & '.\ota_transfer_tests.exe' $scenario
         if ($LASTEXITCODE -ne 0) { throw "OTA transfer scenario $scenario failed ($LASTEXITCODE)." }
     }

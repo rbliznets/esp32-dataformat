@@ -39,7 +39,9 @@ private:
 	static uint16_t saveValue(const std::string &name, T value, uint16_t mode);
 
 	template <typename T>
-	static uint16_t restoreValue(const std::string &name, T &value, bool copy);
+	static uint16_t restoreValue(const std::string &name, T &value, bool copy, bool trialRead = false);
+
+	static bool initImpl(bool allowErase, bool trial);
 
 	/**
 	 * @brief Writes a string to the specified NVS namespace.
@@ -111,9 +113,14 @@ public:
 	 *
 	 * Performs a conservative page-level check (not a check of all stored keys).
 	 * Call during single-threaded OTA trial startup. Normal reads and writes remain
-	 * disabled after a probe, even on failure; call init() only after OTA validation.
+	 * disabled after a probe, even on failure.
 	 */
 	static bool probe();
+
+	// Run ordinary NVS initialization while CStorageTrial protects both partitions.
+	// No repair or erase fallback is allowed; do not expose the API until VALID.
+	static bool prepareTrial();
+	static void activateTrial();
 
 	/**
 	 * @brief Initialize NVS memory.

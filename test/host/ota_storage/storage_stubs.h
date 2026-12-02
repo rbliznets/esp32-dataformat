@@ -17,6 +17,7 @@ constexpr int ESP_ERR_NVS_NO_FREE_PAGES = 0x110d;
 constexpr int ESP_ERR_NVS_NEW_VERSION_FOUND = 0x1110;
 constexpr int ESP_ERR_INVALID_SIZE = 0x104;
 constexpr int ESP_ERR_NOT_SUPPORTED = 0x106;
+constexpr int ESP_ERR_NOT_ALLOWED = 0x10d;
 #define ESP_ERROR_CHECK(expr) do { if ((expr) != ESP_OK) std::abort(); } while (false)
 #define CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE 1024
 #define ESP_LOGE(...) ((void)0)
@@ -26,9 +27,16 @@ inline const char *esp_err_to_name(esp_err_t) { return "mock error"; }
 inline void esp_restart() { std::abort(); }
 inline void vTaskDelay(int) {}
 constexpr int ESP_PARTITION_TYPE_DATA = 1;
+constexpr int ESP_PARTITION_SUBTYPE_DATA_OTA = 0;
 constexpr int ESP_PARTITION_SUBTYPE_DATA_NVS = 2;
 constexpr int ESP_PARTITION_SUBTYPE_DATA_LITTLEFS = 0x83;
-struct esp_partition_t { uint32_t size; bool encrypted; bool readonly; };
+struct esp_partition_t {
+    uint32_t size;
+    bool encrypted = false;
+    bool readonly = false;
+    int type = ESP_PARTITION_TYPE_DATA;
+    int subtype = ESP_PARTITION_SUBTYPE_DATA_NVS;
+};
 const esp_partition_t *esp_partition_find_first(int, int, const char *);
 esp_err_t esp_partition_read_raw(const esp_partition_t *, size_t, void *, size_t);
 uint32_t esp_rom_crc32_le(uint32_t, const uint8_t *, uint32_t);
@@ -42,10 +50,12 @@ esp_err_t esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t *);
 esp_err_t esp_vfs_littlefs_unregister(const char *);
 esp_err_t esp_littlefs_info(const char *, size_t *, size_t *);
 esp_err_t esp_littlefs_format(const char *);
-struct dirent { char d_name[128]; };
+constexpr unsigned char DT_DIR = 4;
+constexpr unsigned char DT_REG = 8;
+struct dirent { char d_name[128]; unsigned char d_type; };
 struct DIR {};
 DIR *opendir(const char *);
-inline dirent *readdir(DIR *) { return nullptr; }
+dirent *readdir(DIR *);
 inline void closedir(DIR *) {}
 inline int rmdir(const char *) { std::abort(); }
 inline int truncate(const char *, int) { std::abort(); }

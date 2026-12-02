@@ -2,6 +2,7 @@
 #include "COTASystem.h"
 #include "CSpiffsSystem.h"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,14 @@ namespace
 const esp_partition_t runningPartition{8, "running"};
 const esp_partition_t slotA{8, "slot_a"};
 const esp_partition_t slotB{8, "slot_b"};
+const esp_partition_t factory{8, "factory", ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY};
+const esp_partition_t otaData{8192, "otadata", ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA};
+const esp_partition_t *running = &runningPartition;
+std::array<uint8_t, 8192> otaBytes;
+esp_err_t stateResult = ESP_OK;
+size_t readBytes = 0;
+size_t failReadAt = otaBytes.size();
+bool missingOtaData = false;
 enum class FailAt { None, Partition, Begin, Write, End, Boot };
 FailAt failure = FailAt::None;
 const esp_partition_t *nextPartition = &slotA;
@@ -207,6 +216,42 @@ void testFileBuffer()
     assert((written == std::vector<uint8_t>{0xE9, 0x0D, 0x0A}));
 }
 
+void testMissingState()
+{
+    // The bootloader selected a trial, but the SDK cannot map otadata.
+    runningState = ESP_OTA_IMG_PENDING_VERIFY;
+    stateResult = ESP_ERR_NOT_FOUND;
+    otaBytes.fill(0xff);
+    otaBytes[4096] = 2; // A record in the second sector must forbid a normal boot.
+    bool pending = true;
+    assert(COTASystem::init(pending) == ESP_ERR_INVALID_STATE && !pending);
+    assert(readBytes == otaBytes.size() && trialCalls.empty());
+
+    otaBytes.fill(0xff);
+    otaBytes.back() = 0; // Checking only the two headers is not enough.
+    readBytes = 0;
+    assert(COTASystem::init(pending) == ESP_ERR_INVALID_STATE && !pending);
+    assert(readBytes == otaBytes.size());
+
+    otaBytes.fill(0xff);
+    failReadAt = 4096;
+    readBytes = 0;
+    assert(COTASystem::init(pending) == ESP_FAIL && !pending);
+    assert(readBytes == failReadAt && trialCalls.empty());
+
+    failReadAt = otaBytes.size();
+    readBytes = 0;
+    assert(COTASystem::init(pending) == ESP_OK && !pending); // Proven serial installation.
+    assert(readBytes == otaBytes.size() && trialCalls.empty());
+
+    missingOtaData = true;
+    assert(COTASystem::init(pending) == ESP_ERR_NOT_FOUND && !pending);
+    stateResult = ESP_ERR_NOT_SUPPORTED;
+    assert(COTASystem::init(pending) == ESP_ERR_NOT_SUPPORTED && !pending);
+    running = &factory;
+    assert(COTASystem::init(pending) == ESP_OK && !pending);
+}
+
 void testTrial(std::string_view scenario)
 {
     runningState = ESP_OTA_IMG_PENDING_VERIFY;
@@ -247,12 +292,27 @@ void testTrial(std::string_view scenario)
 }
 
 const char *esp_err_to_name(esp_err_t) { return "mock"; }
-const esp_partition_t *esp_ota_get_running_partition() { return &runningPartition; }
+const esp_partition_t *esp_ota_get_running_partition() { return running; }
 const esp_partition_t *esp_ota_get_boot_partition() { return bootPartition; }
 esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_img_states_t *state)
 {
-    assert(partition == &runningPartition);
-    *state = runningState;
+    assert(partition == running);
+    if (stateResult == ESP_OK)
+        *state = runningState;
+    return stateResult;
+}
+const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label)
+{
+    assert(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_OTA && label == nullptr);
+    return missingOtaData ? nullptr : &otaData;
+}
+esp_err_t esp_partition_read_raw(const esp_partition_t *part, size_t offset, void *dst, size_t size)
+{
+    assert(part == &otaData && offset == readBytes && offset + size <= otaBytes.size());
+    if (offset == failReadAt)
+        return ESP_FAIL;
+    std::memcpy(dst, otaBytes.data() + offset, size);
+    readBytes += size;
     return ESP_OK;
 }
 esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot()
@@ -366,6 +426,7 @@ int main(int argc, char **argv)
     else if (scenario == "combined-end") testCombinedEnd();
     else if (scenario == "buffer") testBuffer();
     else if (scenario == "file-buffer") testFileBuffer();
+    else if (scenario == "ota-state-not-found") testMissingState();
     else if (scenario.starts_with("trial-")) testTrial(scenario);
     else return 1;
     COTASystem::removeWriteEvent(&writeEvent);
