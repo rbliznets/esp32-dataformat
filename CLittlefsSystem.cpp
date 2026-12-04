@@ -35,8 +35,35 @@ enum class MountMode { Runtime, ProbeUnmounted, ProbeMounted, TrialMounted };
 MountMode mountMode = MountMode::Runtime;
 esp_partition_t probePartition; // The LittleFS driver retains this descriptor until unmount.
 
+// Подписка вызывающей задачи на task watchdog на время операции с флешем.
+// littlefs с CONFIG_LITTLEFS_WDT_RESET вызывает esp_task_wdt_reset() на каждом чтении/записи/стирании;
+// из задачи, не подписанной на TWDT (при старте это main_task), каждый вызов пишет
+// "E task_wdt: esp_task_wdt_reset: task not found" — при монтировании это тысячи строк в журнале.
+// Если задача уже подписана, esp_task_wdt_add() вернёт ошибку, и отписываться не нужно.
+class CWdtScope
+{
+public:
+#ifdef CONFIG_ESP_TASK_WDT_INIT
+    CWdtScope() : mAdded(esp_task_wdt_add(nullptr) == ESP_OK) {}
+    ~CWdtScope()
+    {
+        if (mAdded)
+            esp_task_wdt_delete(nullptr);
+    }
+#else
+    CWdtScope() = default;
+    ~CWdtScope() = default;
+#endif
+private:
+#ifdef CONFIG_ESP_TASK_WDT_INIT
+    bool mAdded = false;
+#endif
+};
+
 bool mountLittlefs(bool readOnly, bool allowFormat)
 {
+    // Вызывающие (probe/prepareTrial/init) уже держат CWdtScope: вложенная подписка на TWDT
+    // не нужна и даёт "task_wdt: add_entry: task is already subscribed".
     esp_vfs_littlefs_conf_t conf = {};
     conf.base_path = "/spiffs";
     conf.format_if_mount_failed = !readOnly && allowFormat;
@@ -192,6 +219,7 @@ void CLittlefsSystem::removeWriteEvent(onWriteEvent *event)
 
 bool CLittlefsSystem::probe()
 {
+    const CWdtScope wdt; // монтирование и обход ФС кормят watchdog (см. CWdtScope)
     if (mountMode != MountMode::ProbeMounted)
     {
         mountMode = MountMode::ProbeUnmounted;
@@ -219,6 +247,7 @@ bool CLittlefsSystem::probe()
 
 bool CLittlefsSystem::prepareTrial()
 {
+    const CWdtScope wdt; // пробное монтирование и обход ФС кормят watchdog (см. CWdtScope)
     if (!CStorageTrial::clean())
         return false;
     if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
@@ -256,6 +285,7 @@ void CLittlefsSystem::activateTrial()
 
 bool CLittlefsSystem::init(bool check, bool allowFormat)
 {
+    const CWdtScope wdt; // монтирование, format и esp_littlefs_info кормят watchdog (см. CWdtScope)
     // After mark VALID, switch from the diagnostic mount to ordinary runtime.
     if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
         return false;
@@ -289,6 +319,7 @@ bool CLittlefsSystem::init(bool check, bool allowFormat)
 #endif
         // Attempt recovery through formatting
         ESP_LOGE(TAG, "Failed to get LittleFS partition information (%s). Formatting...", esp_err_to_name(ret));
+        // init() уже держит CWdtScope: стирание раздела тоже кормит watchdog.
         ret = esp_littlefs_format(nullptr);
         return (ret == ESP_OK);
     }
