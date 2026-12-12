@@ -512,138 +512,103 @@ uint16_t CNvsSystem::saveValue(const std::string &name, T value, uint16_t mode)
  * @param copy If true, value from backup will be copied to main
  * @return Restore result
  */
+namespace
+{
+
+template <typename T>
+esp_err_t readNvsValueFromNamespace(const char *ns, const std::string &name, T &value)
+{
+	nvs_handle_t nvs_handle;
+	esp_err_t err = nvs_open(ns, NVS_READONLY, &nvs_handle);
+	if (err != ESP_OK)
+		return err;
+
+	if constexpr (std::is_same_v<T, uint8_t>)
+		err = nvs_get_u8(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, int8_t>)
+		err = nvs_get_i8(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, uint16_t>)
+		err = nvs_get_u16(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, int16_t>)
+		err = nvs_get_i16(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, uint32_t>)
+		err = nvs_get_u32(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, int32_t>)
+		err = nvs_get_i32(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, uint64_t>)
+		err = nvs_get_u64(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, int64_t>)
+		err = nvs_get_i64(nvs_handle, name.c_str(), &value);
+	else if constexpr (std::is_same_v<T, float>)
+	{
+		uint32_t raw = 0;
+		err = nvs_get_u32(nvs_handle, name.c_str(), &raw);
+		if (err == ESP_OK)
+			std::memcpy(&value, &raw, sizeof(float));
+	}
+	else if constexpr (std::is_same_v<T, double>)
+	{
+		uint64_t raw = 0;
+		err = nvs_get_u64(nvs_handle, name.c_str(), &raw);
+		if (err == ESP_OK)
+			std::memcpy(&value, &raw, sizeof(double));
+	}
+
+	nvs_close(nvs_handle);
+	return err;
+}
+
+template <typename T>
+void handleTypedNvsCommand(const json &nvsCmd, json &answer, const std::string &name, uint16_t mode)
+{
+	T val{};
+	bool hasTypedValue = false;
+	if (nvsCmd.contains("value"))
+	{
+		const auto &v = nvsCmd["value"];
+		if constexpr (std::is_same_v<T, std::string>)
+			hasTypedValue = v.is_string();
+		else if constexpr (std::is_floating_point_v<T>)
+			hasTypedValue = v.is_number();
+		else if constexpr (std::is_unsigned_v<T>)
+			hasTypedValue = v.is_number_unsigned();
+		else
+			hasTypedValue = v.is_number_integer();
+	}
+
+	if (hasTypedValue)
+	{
+		val = nvsCmd["value"].template get<T>();
+		if (CNvsSystem::save(name, val, mode) != NVS_NONE)
+			answer["nvs"]["value"] = val;
+		else
+			answer["nvs"]["error"] = "save";
+	}
+	else
+	{
+		if (CNvsSystem::restore(name, val, true) != NVS_NONE)
+			answer["nvs"]["value"] = val;
+		else
+			answer["nvs"]["error"] = "restore";
+	}
+}
+
+} // namespace
+
 template <typename T>
 uint16_t CNvsSystem::restoreValue(const std::string &name, T &value, bool copy, bool trialRead)
 {
 	if (probeOnly && (!trialRead || copy))
 		return NVS_NONE;
 
-	nvs_handle_t nvs_handle;
-	esp_err_t err;
+	if (readNvsValueFromNamespace("nvs", name, value) == ESP_OK)
+		return NVS_MAIN;
 
-	err = nvs_open("nvs", NVS_READONLY, &nvs_handle);
-	if (err == ESP_OK)
+	if (nvs2 && (readNvsValueFromNamespace("nvs2", name, value) == ESP_OK))
 	{
-		if constexpr (std::is_same_v<T, uint8_t>)
-		{
-			err = nvs_get_u8(nvs_handle, name.c_str(), reinterpret_cast<uint8_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, int8_t>)
-		{
-			err = nvs_get_i8(nvs_handle, name.c_str(), reinterpret_cast<int8_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, uint16_t>)
-		{
-			err = nvs_get_u16(nvs_handle, name.c_str(), reinterpret_cast<uint16_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, int16_t>)
-		{
-			err = nvs_get_i16(nvs_handle, name.c_str(), reinterpret_cast<int16_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, uint32_t>)
-		{
-			err = nvs_get_u32(nvs_handle, name.c_str(), reinterpret_cast<uint32_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, int32_t>)
-		{
-			err = nvs_get_i32(nvs_handle, name.c_str(), reinterpret_cast<int32_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, uint64_t>)
-		{
-			err = nvs_get_u64(nvs_handle, name.c_str(), reinterpret_cast<uint64_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, int64_t>)
-		{
-			err = nvs_get_i64(nvs_handle, name.c_str(), reinterpret_cast<int64_t *>(&value));
-		}
-		else if constexpr (std::is_same_v<T, float>)
-		{
-			uint32_t raw = 0;
-			err = nvs_get_u32(nvs_handle, name.c_str(), &raw);
-			if (err == ESP_OK)
-			{
-				std::memcpy(&value, &raw, sizeof(float));
-			}
-		}
-		else if constexpr (std::is_same_v<T, double>)
-		{
-			uint64_t raw = 0;
-			err = nvs_get_u64(nvs_handle, name.c_str(), &raw);
-			if (err == ESP_OK)
-			{
-				std::memcpy(&value, &raw, sizeof(double));
-			}
-		}
-		nvs_close(nvs_handle);
-		if (err == ESP_OK)
-		{
-			return NVS_MAIN;
-		}
-	}
-
-	if (nvs2)
-	{
-		err = nvs_open("nvs2", NVS_READONLY, &nvs_handle);
-		if (err == ESP_OK)
-		{
-			if constexpr (std::is_same_v<T, uint8_t>)
-			{
-				err = nvs_get_u8(nvs_handle, name.c_str(), reinterpret_cast<uint8_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, int8_t>)
-			{
-				err = nvs_get_i8(nvs_handle, name.c_str(), reinterpret_cast<int8_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, uint16_t>)
-			{
-				err = nvs_get_u16(nvs_handle, name.c_str(), reinterpret_cast<uint16_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, int16_t>)
-			{
-				err = nvs_get_i16(nvs_handle, name.c_str(), reinterpret_cast<int16_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, uint32_t>)
-			{
-				err = nvs_get_u32(nvs_handle, name.c_str(), reinterpret_cast<uint32_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, int32_t>)
-			{
-				err = nvs_get_i32(nvs_handle, name.c_str(), reinterpret_cast<int32_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, uint64_t>)
-			{
-				err = nvs_get_u64(nvs_handle, name.c_str(), reinterpret_cast<uint64_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, int64_t>)
-			{
-				err = nvs_get_i64(nvs_handle, name.c_str(), reinterpret_cast<int64_t *>(&value));
-			}
-			else if constexpr (std::is_same_v<T, float>)
-			{
-				uint32_t raw = 0;
-				err = nvs_get_u32(nvs_handle, name.c_str(), &raw);
-				if (err == ESP_OK)
-				{
-					std::memcpy(&value, &raw, sizeof(float));
-				}
-			}
-			else if constexpr (std::is_same_v<T, double>)
-			{
-				uint64_t raw = 0;
-				err = nvs_get_u64(nvs_handle, name.c_str(), &raw);
-				if (err == ESP_OK)
-				{
-					std::memcpy(&value, &raw, sizeof(double));
-				}
-			}
-			nvs_close(nvs_handle);
-			if (err == ESP_OK)
-			{
-				if (copy)
-					saveValue(name, value, NVS_MAIN);
-				return NVS_BACKUP;
-			}
-		}
+		if (copy)
+			saveValue(name, value, NVS_MAIN);
+		return NVS_BACKUP;
 	}
 
 	return NVS_NONE;
@@ -737,14 +702,20 @@ bool CNvsSystem::initImpl(bool allowErase, bool trial)
 			ESP_LOGW(TAG, "nvs_flash_erase (%d)", err);
 			ESP_ERROR_CHECK(nvs_flash_erase_partition("nvs2"));
 			err = nvs_flash_init_partition("nvs2");
-			nvs2 = false;
+			nvs2 = (err == ESP_OK);
+			nvs2_lock = false;
 		}
-		else
+		else if (err == ESP_OK)
 		{
 			nvs2 = true;
 			uint8_t lock = 0;
 			uint16_t res = restoreValue("lock", lock, false, trial); // Don't copy, just read
 			nvs2_lock = ((res != NVS_NONE) && (lock > 0));
+		}
+		else
+		{
+			nvs2 = false;
+			nvs2_lock = true;
 		}
 	}
 	else
@@ -862,226 +833,31 @@ void CNvsSystem::command(json &cmd, json &answer)
 
 				// === Type handling ===
 				if (tp == "u8")
-				{
-					uint8_t val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number_unsigned())
-					{
-						val = cmd["nvs"]["value"].template get<uint8_t>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<uint8_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "i8")
-				{
-					int8_t val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number_integer())
-					{
-						val = cmd["nvs"]["value"].template get<int8_t>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<int8_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "i16")
-				{
-					int16_t val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number_integer())
-					{
-						val = cmd["nvs"]["value"].template get<int16_t>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<int16_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "i32")
-				{
-					int32_t val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number_integer())
-					{
-						val = cmd["nvs"]["value"].template get<int32_t>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<int32_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "u32")
-				{
-					uint32_t val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number_unsigned())
-					{
-						val = cmd["nvs"]["value"].template get<uint32_t>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<uint32_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "float")
-				{
-					float val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number())
-					{
-						val = cmd["nvs"]["value"].template get<float>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<float>(cmd["nvs"], answer, name, mode);
 				else if (tp == "double")
-				{
-					double val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number())
-					{
-						val = cmd["nvs"]["value"].template get<double>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<double>(cmd["nvs"], answer, name, mode);
 				else if (tp == "string")
-				{
-					std::string val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_string())
-					{
-						val = cmd["nvs"]["value"].template get<std::string>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
-				}
+					handleTypedNvsCommand<std::string>(cmd["nvs"], answer, name, mode);
 				else if (tp == "binary")
 				{
 					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_string())
 					{
 						std::string hexString = cmd["nvs"]["value"].template get<std::string>();
+						if ((hexString.length() & 1) != 0)
+						{
+							answer["nvs"]["error"] = "Odd hex string length";
+							return;
+						}
 						std::vector<uint8_t> data(hexString.length() / 2);
 
 						// Convert HEX string to binary data
@@ -1139,30 +915,7 @@ void CNvsSystem::command(json &cmd, json &answer)
 				// Work with uint16_t variable type (default)
 				else
 				{
-					uint16_t val;
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_number_unsigned())
-					{
-						val = cmd["nvs"]["value"].template get<uint16_t>();
-						if (save(name, val, mode) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "save";
-						}
-					}
-					else
-					{
-						if (restore(name, val, true) != NVS_NONE)
-						{
-							answer["nvs"]["value"] = val;
-						}
-						else
-						{
-							answer["nvs"]["error"] = "restore";
-						}
-					}
+					handleTypedNvsCommand<uint16_t>(cmd["nvs"], answer, name, mode);
 				}
 			}
 

@@ -17,7 +17,7 @@
 #include <string.h>
 #include <stdexcept>
 #include <map>
-#include <sys\stat.h>
+#include <sys/stat.h>
 #include "esp_task_wdt.h"
 #include <filesystem>
 
@@ -322,19 +322,11 @@ bool CSpiffsSystem::endTransaction(bool log)
             }
             closedir(dp);
 
-            // Recursive call to handle remaining artifacts
-            if (res)
-            {
-                endTransaction(log); // Retry completion
-            }
-            else
-            {
-                // Remove transaction marker
-                if (log)
-                    ESP_LOGI(TAG, "remove /spiffs/$");
-                std::remove("/spiffs/$");
-                res = true;
-            }
+            // Remove transaction marker
+            if (log)
+                ESP_LOGI(TAG, "remove /spiffs/$");
+            std::remove("/spiffs/$");
+            res = true;
         }
     }
     return res; // true - if changes require checking
@@ -762,6 +754,11 @@ void CSpiffsSystem::command(json &cmd, json &answer)
             if (cmd["spiffs"].contains("data") && cmd["spiffs"]["data"].is_string())
             {
                 std::string hexString = cmd["spiffs"]["data"].template get<std::string>();
+                if ((hexString.length() & 1) != 0)
+                {
+                    answer["spiffs"]["error"] = "Odd hex string length";
+                    return;
+                }
                 std::vector<uint8_t> data(hexString.length() / 2);
 
                 // Convert HEX string to binary data
@@ -810,6 +807,13 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                         std::fclose(f);
                         truncate(str.c_str(), offset);
                         f = std::fopen(str.c_str(), "a");
+                        if (f == nullptr)
+                        {
+                            writeEvent(false);
+                            ESP_LOGW(TAG, "Failed to reopen file %s", fname.c_str());
+                            answer["spiffs"]["error"] = "Failed to open file " + fname;
+                            return;
+                        }
                         fsize = offset;
                         answer["spiffs"]["rewrite"] = true;
                     }

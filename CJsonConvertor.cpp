@@ -30,10 +30,10 @@ void CJsonConvertor::data2bin(json &item)
 			// Get the hex string value
 			std::string hexString = val.template get<std::string>();
 			// Prepare vector for binary data (half the length of hex string)
-			std::vector<uint8_t> data(hexString.length() / 2);
-			bool convert = true;
+			bool convert = ((hexString.length() & 1) == 0);
+			std::vector<uint8_t> data(convert ? (hexString.length() / 2) : 0);
 			// Convert HEX string to binary data
-			for (size_t i = 0; i < hexString.length(); i += 2)
+			for (size_t i = 0; convert && (i < hexString.length()); i += 2)
 			{
 				// Extract two characters representing one hex byte
 				std::string byteStr = hexString.substr(i, 2);
@@ -165,6 +165,11 @@ json CJsonConvertor::Cbor2Json(std::vector<uint8_t> &src)
 std::vector<uint8_t> CJsonConvertor::Str2Bin(std::string &hexString, std::string &error)
 {
 	error = "";
+	if ((hexString.length() & 1) != 0)
+	{
+		error = "Odd hex string length";
+		return {};
+	}
 	std::vector<uint8_t> dt(hexString.length() / 2);
 	// Convert HEX string to binary data
 	for (size_t i = 0; i < hexString.length(); i += 2)

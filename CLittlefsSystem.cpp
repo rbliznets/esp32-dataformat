@@ -19,7 +19,7 @@
 #include <string.h>
 #include <stdexcept>
 #include <map>
-#include <sys\stat.h>
+#include <sys/stat.h>
 #include "esp_task_wdt.h"
 #include <filesystem>
 #include <memory>
@@ -295,12 +295,7 @@ bool CLittlefsSystem::init(bool check, bool allowFormat)
         return false;
 
     // Additional transaction completion check
-    check |= endTransaction(true);
-
-    // Check file system integrity
-    if (check)
-    {
-    }
+    (void)endTransaction(true);
 
     // Get partition information
     size_t total = 0, used = 0;
@@ -949,6 +944,11 @@ void CLittlefsSystem::command(json &cmd, json &answer)
             if (cmd["spiffs"].contains("data") && cmd["spiffs"]["data"].is_string())
             {
                 std::string hexString = cmd["spiffs"]["data"].template get<std::string>();
+                if ((hexString.length() & 1) != 0)
+                {
+                    answer["spiffs"]["error"] = "Odd hex string length";
+                    return;
+                }
                 std::vector<uint8_t> data(hexString.length() / 2);
 
                 // Convert HEX string to binary data
@@ -997,6 +997,13 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                         std::fclose(f);
                         truncate(str.c_str(), offset);
                         f = std::fopen(str.c_str(), "a");
+                        if (f == nullptr)
+                        {
+                            writeEvent(false);
+                            ESP_LOGW(TAG, "Failed to reopen file %s", fname.c_str());
+                            answer["spiffs"]["error"] = "Failed to open file " + fname;
+                            return;
+                        }
                         fsize = offset;
                         answer["spiffs"]["rewrite"] = true;
                     }
