@@ -219,7 +219,7 @@ void CLittlefsSystem::removeWriteEvent(onWriteEvent *event)
 
 bool CLittlefsSystem::probe()
 {
-    const CWdtScope wdt; // монтирование и обход ФС кормят watchdog (см. CWdtScope)
+    [[maybe_unused]] const CWdtScope wdt; // монтирование и обход ФС кормят watchdog (см. CWdtScope)
     if (mountMode != MountMode::ProbeMounted)
     {
         mountMode = MountMode::ProbeUnmounted;
@@ -247,7 +247,7 @@ bool CLittlefsSystem::probe()
 
 bool CLittlefsSystem::prepareTrial()
 {
-    const CWdtScope wdt; // пробное монтирование и обход ФС кормят watchdog (см. CWdtScope)
+    [[maybe_unused]] const CWdtScope wdt; // пробное монтирование и обход ФС кормят watchdog (см. CWdtScope)
     if (!CStorageTrial::clean())
         return false;
     if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
@@ -285,7 +285,7 @@ void CLittlefsSystem::activateTrial()
 
 bool CLittlefsSystem::init(bool check, bool allowFormat)
 {
-    const CWdtScope wdt; // монтирование, format и esp_littlefs_info кормят watchdog (см. CWdtScope)
+    [[maybe_unused]] const CWdtScope wdt; // монтирование, format и esp_littlefs_info кормят watchdog (см. CWdtScope)
     // After mark VALID, switch from the diagnostic mount to ordinary runtime.
     if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
         return false;

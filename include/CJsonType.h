@@ -9,7 +9,12 @@
 #pragma once
 
 #include "sdkconfig.h"
+// nlohmann::json использует устаревший std::is_trivial; предупреждение стороннего
+// заголовка не относится к коду проекта и заглушается только на время его включения.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <nlohmann/json.hpp>
+#pragma GCC diagnostic pop
 
 #if CONFIG_DATAFORMAT_JSON_INPSRAM
 #include "esp_heap_caps.h"
