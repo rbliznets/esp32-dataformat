@@ -31,7 +31,7 @@ public:
 	  \param[in] size Data size in bytes.
 	  \return true if CRC calculated correctly and data is intact, false if data is corrupted.
 	*/
-	static bool Check(uint8_t *data, uint16_t size);
+	static bool Check(const uint8_t *data, uint16_t size);
 
 	/// Calculate CRC-16 for data.
 	/*!
@@ -43,7 +43,7 @@ public:
 	  \param[in] size Data size in bytes.
 	  \param[out] crc Pointer to variable where CRC-16 calculation result will be written.
 	*/
-	static void Create(uint8_t *data, uint16_t size, uint16_t *crc);
+	static void Create(const uint8_t *data, uint16_t size, uint16_t *crc);
 
 	/// Get initial CRC-16 value.
 	/*!
@@ -61,5 +61,5 @@ public:
 	  \param[in] size Size of additional data in bytes.
 	  \param[in,out] crc Pointer to variable with current CRC-16 value, which will be updated.
 	*/
-	static void Add(uint8_t *data, uint16_t size, uint16_t *crc);
+	static void Add(const uint8_t *data, uint16_t size, uint16_t *crc);
 };

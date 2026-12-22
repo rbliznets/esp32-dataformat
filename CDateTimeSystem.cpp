@@ -11,12 +11,38 @@
 #include "nvs_flash.h"
 #include "CNvsSystem.h"
 #include "esp_system.h"
+#include <cstdio>
 #include <ctime>
 
-bool CDateTimeSystem::mSync = false; ///< Time synchronization flag (true - time is synchronized)
-bool CDateTimeSystem::mApproximate = false;
-bool CDateTimeSystem::mUpdateFlashApproximate = false; 
-bool CDateTimeSystem::mUpdateFlashSync = false; 
+std::atomic<bool> CDateTimeSystem::mSync{false}; ///< Time synchronization flag (true - time is synchronized)
+std::atomic<bool> CDateTimeSystem::mApproximate{false};
+std::atomic<bool> CDateTimeSystem::mUpdateFlashApproximate{false};
+std::atomic<bool> CDateTimeSystem::mUpdateFlashSync{false};
+
+namespace
+{
+constexpr time_t kDefaultEpoch = 1766188805;
+constexpr time_t kMinEpoch = 0;
+constexpr uint64_t kMaxEpochU64 = 4102444800ULL; // 2100-01-01 00:00:00 UTC
+
+bool isValidEpoch(time_t t)
+{
+	return (t >= kMinEpoch) && (static_cast<uint64_t>(t) <= kMaxEpochU64);
+}
+
+bool formatLocalTime(time_t t, char *buf, size_t bufSize)
+{
+	struct tm tmBuf{};
+#if defined(_WIN32)
+	if (localtime_s(&tmBuf, &t) != 0)
+		return false;
+#else
+	if (localtime_r(&t, &tmBuf) == nullptr)
+		return false;
+#endif
+	return std::strftime(buf, bufSize, "%Y-%m-%d %H:%M:%S", &tmBuf) > 0;
+}
+} // namespace
 
 /**
  * @brief Initialize system time on startup
@@ -27,18 +53,22 @@ bool CDateTimeSystem::mUpdateFlashSync = false;
 void CDateTimeSystem::init()
 {
 	// If time is already synchronized, re-initialization is not required
-	if (mSync)
+	if (mSync.load())
 		return;
 
-	std::time_t now = 1766188805; // Default time (backup value)
+	std::time_t now = kDefaultEpoch; // Default time (backup value)
 
-	CNvsSystem::restore("timestamp", now);
+	std::time_t restored = kDefaultEpoch;
+	if (CNvsSystem::restore("timestamp", restored) != NVS_NONE && isValidEpoch(restored))
+		now = restored;
 
 	// Set system time
 	timeval t = {.tv_sec = now, .tv_usec = 0};
 	settimeofday(&t, nullptr);
 
-	ESP_LOGI("start date", "%s", std::ctime(&now));
+	char tmbuf[32];
+	if (formatLocalTime(now, tmbuf, sizeof(tmbuf)))
+		ESP_LOGI("start date", "%s", tmbuf);
 }
 
 /**
@@ -55,8 +85,11 @@ void CDateTimeSystem::init()
  */
 bool CDateTimeSystem::setDateTime(time_t now, bool force, bool approximate)
 {
-	// If not force setting and time already synchronized - block
-	if (!force && mSync)
+	if (!isValidEpoch(now))
+		return false;
+
+	// Block if time is already synchronized and either not forced or new time is only approximate
+	if (mSync.load() && (!force || approximate))
 		return false;
 
 	timeval t = {.tv_sec = now, .tv_usec = 0};
@@ -66,25 +99,25 @@ bool CDateTimeSystem::setDateTime(time_t now, bool force, bool approximate)
 		// Approximate synchronization - check time monotonicity
 		timeval tv_start;
 		gettimeofday(&tv_start, nullptr);
-		if (tv_start.tv_sec <= now)
-		{
-			settimeofday(&t, nullptr);
-			mApproximate = true;
-			// // If force setting - save time
-			// if (force)
-			// {
-			// 	saveDateTime();
-			// }
-		}
+		if (tv_start.tv_sec > now)
+			return false;
+
+		if (settimeofday(&t, nullptr) != 0)
+			return false;
+		mApproximate.store(true);
 	}
 	else
 	{
 		// Precise synchronization - set time and save
-		settimeofday(&t, nullptr);
-		// saveDateTime();
-		mSync = true; // Mark time as synchronized
+		if (settimeofday(&t, nullptr) != 0)
+			return false;
+		mApproximate.store(false);
+		mSync.store(true); // Mark time as synchronized
 	}
-	ESP_LOGI("new date", "%s", std::ctime(&now));
+
+	char tmbuf[32];
+	if (formatLocalTime(now, tmbuf, sizeof(tmbuf)))
+		ESP_LOGI("new date", "%s", tmbuf);
 	return true;
 }
 
@@ -97,22 +130,32 @@ bool CDateTimeSystem::setDateTime(time_t now, bool force, bool approximate)
  */
 bool CDateTimeSystem::saveDateTime(bool forceSave)
 {
-	if(!forceSave)
+	const bool synced = mSync.load();
+	const bool approx = mApproximate.load();
+	if (!forceSave)
 	{
-		if(mSync && mUpdateFlashSync)
+		if (synced)
+		{
+			if (mUpdateFlashSync.load())
+				return false;
+		}
+		else if (approx && mUpdateFlashApproximate.load())
+		{
 			return false;
-		if(mApproximate && mUpdateFlashApproximate)
-			return false;
+		}
 	}
 	timeval tv_start;
 	gettimeofday(&tv_start, nullptr);
-	if(CNvsSystem::save("timestamp", tv_start.tv_sec) != NVS_NONE)
+	if (CNvsSystem::save("timestamp", tv_start.tv_sec) != NVS_NONE)
 	{
-		if(mSync)
-			mUpdateFlashSync = true;
-		if(mApproximate)
-			mUpdateFlashApproximate = true;
-		ESP_LOGI("save date", "%s", std::ctime(&tv_start.tv_sec));
+		if (synced)
+			mUpdateFlashSync.store(true);
+		else if (approx)
+			mUpdateFlashApproximate.store(true);
+
+		char tmbuf[32];
+		if (formatLocalTime(tv_start.tv_sec, tmbuf, sizeof(tmbuf)))
+			ESP_LOGI("save date", "%s", tmbuf);
 		return true;
 	}
 	else
@@ -133,7 +176,7 @@ bool CDateTimeSystem::saveDateTime(bool forceSave)
  */
 void CDateTimeSystem::command(json &cmd, json &answer)
 {
-	if (cmd.contains("sync"))
+	if (cmd.contains("sync") && cmd["sync"].is_object())
 	{
 		bool force = false;
 		// Check force synchronization flag
@@ -149,12 +192,21 @@ void CDateTimeSystem::command(json &cmd, json &answer)
 			approximate = cmd["sync"]["approximate"].template get<bool>();
 		}
 
-		time_t epoch;
 		// Set time by timestamp
-		if (cmd["sync"].contains("epoch") && cmd["sync"]["epoch"].is_number_unsigned())
+		if (cmd["sync"].contains("epoch"))
 		{
-			epoch = cmd["sync"]["epoch"].template get<time_t>();
-			force = setDateTime(epoch, force, approximate);
+			if (!cmd["sync"]["epoch"].is_number_unsigned())
+			{
+				answer["sync"]["error"] = "wrong param";
+				return;
+			}
+			const uint64_t epochU64 = cmd["sync"]["epoch"].template get<uint64_t>();
+			if (epochU64 > kMaxEpochU64)
+			{
+				answer["sync"]["error"] = "epoch out of range";
+				return;
+			}
+			force = setDateTime(static_cast<time_t>(epochU64), force, approximate);
 		}
 		// Force save current time
 		else if (cmd["sync"].contains("force"))
@@ -175,7 +227,7 @@ void CDateTimeSystem::command(json &cmd, json &answer)
 		timeval tv_start;
 		gettimeofday(&tv_start, nullptr);
 		answer["sync"]["epoch"] = tv_start.tv_sec;
-		if (!mSync)
+		if (!mSync.load())
 			answer["sync"]["sync"] = false;
 	}
 }
@@ -191,12 +243,11 @@ void CDateTimeSystem::log()
 	timeval tv_start;
 	gettimeofday(&tv_start, nullptr);
 	time_t nowtime = tv_start.tv_sec;
-	tm *t = localtime(&nowtime);
 	char tmbuf[64];
 
-	// Format time to string YYYY-MM-DD HH:MM:SS
-	strftime(tmbuf, sizeof(tmbuf), "%Y-%m-%d %H:%M:%S", t);
+	if (!formatLocalTime(nowtime, tmbuf, sizeof(tmbuf)))
+		std::snprintf(tmbuf, sizeof(tmbuf), "%lld", static_cast<long long>(nowtime));
 
 	// Output time information and synchronization status to log
-	ESP_LOGI("DateTimeSystem", "Time: %s (Sync: %s)", tmbuf, mSync ? "true" : "false");
+	ESP_LOGI("DateTimeSystem", "Time: %s (Sync: %s)", tmbuf, mSync.load() ? "true" : "false");
 }

@@ -12,6 +12,7 @@
 
 #include "CJsonType.h"
 
+#include <atomic>
 #include <sys/time.h>
 
 /// Static class for synchronizing and managing system time.
@@ -22,10 +23,10 @@
 class CDateTimeSystem
 {
 protected:
-	static bool mSync; ///< Time synchronization status flag (true - time is synchronized)
-	static bool mApproximate; 
-	static bool mUpdateFlashApproximate; 
-	static bool mUpdateFlashSync; 
+	static std::atomic<bool> mSync; ///< Time synchronization status flag (true - time is synchronized)
+	static std::atomic<bool> mApproximate;
+	static std::atomic<bool> mUpdateFlashApproximate;
+	static std::atomic<bool> mUpdateFlashSync;
 
 public:
 	/// Initialize system time on startup.
@@ -61,8 +62,8 @@ public:
 
 	/// @brief Get time synchronization flag
 	/// @return true if time is synchronized, false if not
-	static inline bool isSync() { return mSync; }
-	static inline bool isApproximate() { return (mSync || mApproximate); }
+	static inline bool isSync() { return mSync.load(); }
+	static inline bool isApproximate() { return (mSync.load() || mApproximate.load()); }
 
 	/// @brief Output current date and time to log
 	/*!

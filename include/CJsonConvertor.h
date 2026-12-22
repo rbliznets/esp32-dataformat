@@ -15,21 +15,25 @@ class CJsonConvertor
 {
 protected:
 #ifdef CONFIG_CBOR_BINARY_FIELD
+    static constexpr int kMaxDepth = 32;
+
     /**
      * @brief Convert hex string fields to binary data in JSON object
      * @param item JSON object to process
+     * @param depth Current recursion depth
      *
      * Converts string values with the configured binary field name to binary format.
      */
-    static void data2bin(json &item);
+    static void data2bin(json &item, int depth = 0);
 
     /**
      * @brief Convert binary data fields to hex string in JSON object
      * @param item JSON object to process
+     * @param depth Current recursion depth
      *
      * Converts binary data back to hex string representation for JSON serialization.
      */
-    static void bin2data(json &item);
+    static void bin2data(json &item, int depth = 0);
 #endif
 
 public:
@@ -38,16 +42,16 @@ public:
      * @param src Source JSON object to convert
      * @return Vector containing CBOR binary data
      */
-    static std::vector<uint8_t> Json2Cbor(json &src);
+    static std::vector<uint8_t> Json2Cbor(const json &src);
 
     /**
      * @brief Convert CBOR binary data to JSON object
      * @param src Source CBOR binary data to convert
      * @return JSON object
      */
-    static json Cbor2Json(std::vector<uint8_t> &src);
+    static json Cbor2Json(const std::vector<uint8_t> &src);
 
-    static std::vector<uint8_t> Str2Bin(std::string& hexString, std::string& error);
-    static std::string Bin2Str(std::vector<uint8_t>& bin);
-    static std::string Bin2Str(uint8_t* data, uint16_t size);
+    static std::vector<uint8_t> Str2Bin(const std::string &hexString, std::string &error);
+    static std::string Bin2Str(const std::vector<uint8_t> &bin);
+    static std::string Bin2Str(const uint8_t *data, uint16_t size);
 };

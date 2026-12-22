@@ -11,7 +11,9 @@
 #include "esp_partition.h"
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <string.h>
+#include <vector>
 
 static const char *TAG = "ota"; ///< Tag for logging
 
@@ -28,9 +30,20 @@ std::list<onWriteEvent *> COTASystem::mWriteQueue; ///< Queue of callback functi
  *
  * Function notifies all registered callback functions about OTA process start or end.
  */
+namespace
+{
+    std::mutex mWriteQueueMutex;
+    std::mutex mTransferMutex;
+}
+
 void COTASystem::writeEvent(bool lock)
 {
-    for (auto const &event : mWriteQueue)
+    std::vector<onWriteEvent *> snapshot;
+    {
+        std::lock_guard<std::mutex> guard(mWriteQueueMutex);
+        snapshot.assign(mWriteQueue.begin(), mWriteQueue.end());
+    }
+    for (auto const &event : snapshot)
     {
         event(lock);
     }
@@ -44,6 +57,15 @@ void COTASystem::writeEvent(bool lock)
  */
 void COTASystem::addWriteEvent(onWriteEvent *event)
 {
+    if (event == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> guard(mWriteQueueMutex);
+    for (auto const &e : mWriteQueue)
+    {
+        if (e == event)
+            return;
+    }
     mWriteQueue.push_back(event);
 }
 
@@ -55,6 +77,7 @@ void COTASystem::addWriteEvent(onWriteEvent *event)
  */
 void COTASystem::removeWriteEvent(onWriteEvent *event)
 {
+    std::lock_guard<std::mutex> guard(mWriteQueueMutex);
     std::erase_if(mWriteQueue, [event](const auto &item)
                   { return item == event; });
 }
@@ -65,6 +88,12 @@ namespace
 {
     enum class TrialState { Inactive, Pending, Resolving, Confirmed, Failed };
     std::atomic<TrialState> trialState{TrialState::Inactive};
+
+    bool isTrialBlockingOta()
+    {
+        const TrialState st = trialState.load();
+        return st != TrialState::Inactive && st != TrialState::Confirmed;
+    }
 
     bool isOtaSlot(const esp_partition_t *part)
     {
@@ -135,6 +164,11 @@ void COTASystem::onConfirmTimeout(void *)
     {
         ESP_LOGE(TAG, "Firmware not confirmed within %d ms; attempting rollback", OTA_CONFIRM_TIMEOUT_MS);
         rollbackTrial();
+        if (mConfirmTimer != nullptr)
+        {
+            (void)esp_timer_delete(mConfirmTimer);
+            mConfirmTimer = nullptr;
+        }
     }
 }
 
@@ -165,6 +199,13 @@ esp_err_t COTASystem::init(bool &pending)
 
     pending = true;
     trialState.store(TrialState::Pending);
+    if (mConfirmTimer != nullptr)
+    {
+        const esp_err_t stopErr = esp_timer_stop_blocking(mConfirmTimer, portMAX_DELAY);
+        if (stopErr == ESP_OK || stopErr == ESP_ERR_INVALID_STATE)
+            (void)esp_timer_delete(mConfirmTimer);
+        mConfirmTimer = nullptr;
+    }
     const esp_timer_create_args_t timerArgs = {
         .callback = &onConfirmTimeout,
         .arg = nullptr,
@@ -173,7 +214,14 @@ esp_err_t COTASystem::init(bool &pending)
         .skip_unhandled_events = false};
     err = esp_timer_create(&timerArgs, &mConfirmTimer);
     if (err == ESP_OK)
+    {
         err = esp_timer_start_once(mConfirmTimer, (uint64_t)OTA_CONFIRM_TIMEOUT_MS * 1000);
+        if (err != ESP_OK)
+        {
+            (void)esp_timer_delete(mConfirmTimer);
+            mConfirmTimer = nullptr;
+        }
+    }
     if (err != ESP_OK)
         ESP_LOGE(TAG, "Cannot arm OTA confirmation deadline (%s)", esp_err_to_name(err));
     return err;
@@ -187,7 +235,7 @@ esp_err_t COTASystem::confirmFirmware(bool ok)
     if (mConfirmTimer != nullptr)
     {
         esp_err_t err = esp_timer_stop_blocking(mConfirmTimer, portMAX_DELAY);
-        if (err == ESP_OK)
+        if (err == ESP_OK || err == ESP_ERR_INVALID_STATE)
             err = esp_timer_delete(mConfirmTimer);
         if (err != ESP_OK)
             ESP_LOGE(TAG, "Cannot release OTA confirmation timer (%s)", esp_err_to_name(err));
@@ -213,13 +261,19 @@ esp_err_t COTASystem::confirmFirmware(bool ok)
  *
  * Emergency terminates current OTA update process and resets state.
  */
-void COTASystem::abort()
+void COTASystem::abortLocked()
 {
     if (mTransfer.state == TransferState::Staged)
         return; // No live handle; keep the selected image protected until reboot.
     if (mTransfer.state == TransferState::Writing)
         esp_ota_abort(mTransfer.handle);
     mTransfer = {};
+}
+
+void COTASystem::abort()
+{
+    std::lock_guard<std::mutex> guard(mTransferMutex);
+    abortLocked();
 }
 
 COTASystem::Transfer COTASystem::mTransfer{};
@@ -233,7 +287,7 @@ bool COTASystem::append(const uint8_t *data, size_t size, json &result)
         if (partition == nullptr)
         {
             ESP_LOGE(TAG, "update partition failed");
-            abort();
+            abortLocked();
             result["error"] = "update partition failed";
             return false;
         }
@@ -247,7 +301,7 @@ bool COTASystem::append(const uint8_t *data, size_t size, json &result)
         if (err != ESP_OK)
         {
             ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
-            abort(); // Still Ready; there is no valid SDK handle to abort.
+            abortLocked(); // Still Ready; there is no valid SDK handle to abort.
             result["error"] = "esp_ota_begin failed";
             return false;
         }
@@ -265,7 +319,7 @@ bool COTASystem::append(const uint8_t *data, size_t size, json &result)
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
-        abort();
+        abortLocked();
         result["error"] = "esp_ota_write failed";
         return false;
     }
@@ -319,6 +373,11 @@ void COTASystem::command(json &cmd, json &answer)
 
     const auto &request = cmd["ota"];
     auto &result = answer["ota"] = json::object();
+    if (isTrialBlockingOta())
+    {
+        result["error"] = "OTA unavailable during firmware trial";
+        return;
+    }
     if (!request.is_object())
     {
         result["error"] = "wrong format";
@@ -369,6 +428,7 @@ void COTASystem::command(json &cmd, json &answer)
         }
     }
 
+    std::lock_guard<std::mutex> guard(mTransferMutex);
     if (mTransfer.state == TransferState::Staged)
     {
         result["offset"] = mTransfer.offset;
@@ -392,18 +452,29 @@ void COTASystem::command(json &cmd, json &answer)
         return;
     }
 
-    if (begin)
+    if (begin && !hasData)
     {
-        abort();
-        mTransfer.state = TransferState::Ready;
-        if (!hasData)
+        if (mTransfer.state == TransferState::Writing)
         {
-            result["mode"] = "begin";
-            return;
+            writeEvent(true);
+            abortLocked();
+            writeEvent(false);
         }
+        else
+        {
+            abortLocked();
+        }
+        mTransfer.state = TransferState::Ready;
+        result["mode"] = "begin";
+        return;
     }
 
     writeEvent(true);
+    if (begin)
+    {
+        abortLocked();
+        mTransfer.state = TransferState::Ready;
+    }
     if (!hasData || append(data.data(), data.size(), result))
     {
         if (end)
@@ -421,17 +492,21 @@ void COTASystem::command(json &cmd, json &answer)
 /** @brief Stage an entire firmware image from a preloaded buffer. */
 json COTASystem::update(const uint8_t *data, uint32_t size)
 {
+    if (isTrialBlockingOta())
+        return {{"error", "OTA unavailable during firmware trial"}};
     if (data == nullptr || size == 0)
         return {{"error", "empty firmware buffer"}};
+
+    std::lock_guard<std::mutex> guard(mTransferMutex);
     if (mTransfer.state == TransferState::Staged)
         return {{"error", "firmware already staged"}};
 
     auto result = json::object();
     writeEvent(true);
-    abort();
+    abortLocked();
     mTransfer.state = TransferState::Ready;
     if (!append(data, size, result))
-        abort(); // A failed buffer update never leaves a stream armed.
+        abortLocked(); // A failed buffer update never leaves a stream armed.
     else if (finish(result))
         result = {{"ok", "firmware was saved"}};
     writeEvent(false);

@@ -10,12 +10,61 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "COTASystem.h"
-#include "CSpiffsSystem.h"
+#include "CLittlefsSystem.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 static const char *TAG = "buf";
+
+namespace
+{
+constexpr uint32_t kMaxBufferSize = 4u * 1024u * 1024u;
+constexpr size_t kMaxCheckEmptyEntries = 128;
+
+#ifdef CONFIG_DATAFORMAT_BUFFERS_INPSRAM
+constexpr uint32_t kBufAllocCaps = MALLOC_CAP_SPIRAM;
+#else
+constexpr uint32_t kBufAllocCaps = MALLOC_CAP_DEFAULT;
+#endif
+
+bool isValidRelativePath(const std::string &path)
+{
+    if (path.empty() || path.find('\0') != std::string::npos)
+        return false;
+    if (path.front() == '/' || path.back() == '/')
+        return false;
+    if (path == "$")
+        return false;
+
+    size_t pos = 0;
+    while (pos < path.size())
+    {
+        const size_t slash = path.find('/', pos);
+        const size_t segLen = (slash == std::string::npos) ? (path.size() - pos) : (slash - pos);
+        if (segLen == 0)
+            return false;
+        const std::string_view seg(path.data() + pos, segLen);
+        if (seg == "." || seg == "..")
+            return false;
+        if (slash == std::string::npos)
+            break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+uint8_t *allocPartsBuffer(size_t count, uint8_t fillValue)
+{
+    if (count == 0 || heap_caps_get_largest_free_block(kBufAllocCaps) < count)
+        return nullptr;
+    uint8_t *ptr = static_cast<uint8_t *>(heap_caps_calloc(count, 1, kBufAllocCaps));
+    if (ptr != nullptr && fillValue != 0)
+        std::memset(ptr, fillValue, count);
+    return ptr;
+}
+} // namespace
 
 static bool getBufferLayout(const json &request, uint64_t size, uint16_t &part, uint16_t &lastPart)
 {
@@ -48,13 +97,13 @@ bool CBufferSystem::init(uint32_t size)
     // Free memory if buffer was already created
     free();
 
-#ifdef CONFIG_DATAFORMAT_BUFFERS_INPSRAM
-    // Allocate memory in PSRAM (external memory)
-    mBuffer = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
-#else
-    // Allocate memory in regular heap
-    mBuffer = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_DEFAULT);
-#endif
+    if (size == 0 || size > kMaxBufferSize)
+        return false;
+
+    if (heap_caps_get_largest_free_block(kBufAllocCaps) < size)
+        return false;
+
+    mBuffer = static_cast<uint8_t *>(heap_caps_malloc(size, kBufAllocCaps));
 
     if (mBuffer != nullptr)
     {
@@ -75,14 +124,15 @@ void CBufferSystem::free()
         // Free buffer
         heap_caps_free(mBuffer);
         mBuffer = nullptr;
-
-        // Free parts flags array
-        if (mParts != nullptr)
-        {
-            delete[] mParts;
-            mParts = nullptr;
-        }
     }
+    if (mParts != nullptr)
+    {
+        heap_caps_free(mParts);
+        mParts = nullptr;
+    }
+    mSize = 0;
+    mLastPart = 0;
+    mRead = false;
 }
 
 /**
@@ -96,7 +146,7 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
     cancel = false;
 
     // Check if buffer command exists
-    if (cmd.contains("buf"))
+    if (cmd.contains("buf") && cmd["buf"].is_object())
     {
         answer["buf"] = json::object();
 
@@ -115,14 +165,22 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
                 mLastPart = lastPart;
 
                 // Create array of flags to track filled parts
-                mParts = new uint8_t[mLastPart + 1];
-                std::memset(mParts, 0, mLastPart + 1);
+                mParts = allocPartsBuffer(static_cast<size_t>(mLastPart) + 1, 0);
+                if (mParts == nullptr)
+                {
+                    free();
+                    std::string str = "Buf wasn't created ";
+                    str += std::to_string(size);
+                    answer["buf"]["error"] = str;
+                }
+                else
+                {
+                    mRead = false;
 
-                mRead = false;
-
-                std::string str = "Buf was created ";
-                str += std::to_string(mSize) + "(" + std::to_string(mPart) + ")";
-                answer["buf"]["ok"] = str;
+                    std::string str = "Buf was created ";
+                    str += std::to_string(mSize) + "(" + std::to_string(mPart) + ")";
+                    answer["buf"]["ok"] = str;
+                }
             }
             else
             {
@@ -140,14 +198,23 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
             }
             else
             {
-                // Form list of unfilled parts
+                // Form bounded list of unfilled parts
                 answer["buf"]["empty"] = json::array();
-                for (int i = 0; i <= mLastPart; i++)
+                size_t missingCount = 0;
+                for (uint32_t i = 0; i <= mLastPart; ++i)
                 {
                     if (mParts[i] == 0)
                     {
-                        answer["buf"]["empty"] += std::to_string(i);
+                        ++missingCount;
+                        if (answer["buf"]["empty"].size() < kMaxCheckEmptyEntries)
+                        {
+                            answer["buf"]["empty"] += std::to_string(i);
+                        }
                     }
+                }
+                if (missingCount > kMaxCheckEmptyEntries)
+                {
+                    answer["buf"]["truncated"] = true;
                 }
                 answer["buf"]["size"] = mSize;
                 answer["buf"]["part"] = mPart;
@@ -156,26 +223,37 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
         // Write buffer to file command
         else if (cmd["buf"].contains("wr") && cmd["buf"]["wr"].is_string())
         {
-            if (mBuffer == nullptr)
+            if (mBuffer == nullptr || mParts == nullptr)
             {
                 answer["buf"]["error"] = "Buf wasn't created";
+            }
+            else if (!mRead && std::find(mParts, mParts + mLastPart + 1, uint8_t{0}) != mParts + mLastPart + 1)
+            {
+                answer["buf"]["error"] = "Buf is incomplete";
             }
             else
             {
                 std::string fname = cmd["buf"]["wr"].template get<std::string>();
-                std::string str = "/spiffs/" + fname;
-
-                // Write buffer to SPIFFS file
-                if (!CSpiffsSystem::writeBuffer(str.c_str(), mBuffer, mSize))
+                if (!isValidRelativePath(fname))
                 {
-                    answer["buf"]["error"] = "Failed to write to file " + fname;
+                    answer["buf"]["error"] = "Invalid file path";
                 }
                 else
                 {
-                    // Optionally free buffer after writing
-                    if (cmd["buf"].contains("free"))
-                        free();
-                    answer["buf"]["ok"] = "file " + fname + " was saved";
+                    std::string str = "/spiffs/" + fname;
+
+                    // Write buffer to LittleFS file (overwrite)
+                    if (!CLittlefsSystem::writeBuffer(str.c_str(), mBuffer, mSize, true))
+                    {
+                        answer["buf"]["error"] = "Failed to write to file " + fname;
+                    }
+                    else
+                    {
+                        // Optionally free buffer after writing
+                        if (cmd["buf"].contains("free"))
+                            free();
+                        answer["buf"]["ok"] = "file " + fname + " was saved";
+                    }
                 }
             }
         }
@@ -203,6 +281,11 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
         else if (cmd["buf"].contains("rd") && cmd["buf"]["rd"].is_string())
         {
             std::string fname = cmd["buf"]["rd"].template get<std::string>();
+            if (!isValidRelativePath(fname))
+            {
+                answer["buf"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
 
             // Open file for reading
@@ -231,12 +314,19 @@ void CBufferSystem::command(json &cmd, json &answer, bool &cancel)
                     if (std::fseek(f, 0, SEEK_SET) == 0 && std::fread(mBuffer, 1, mSize, f) == mSize)
                     {
                         // Initialize flags array - all parts filled
-                        mParts = new uint8_t[mLastPart + 1];
-                        std::memset(mParts, 1, mLastPart + 1);
-                        answer["buf"]["ok"] = "buffer was loaded from " + fname;
-                        answer["buf"]["size"] = mSize;
-                        answer["buf"]["part"] = mPart;
-                        mRead = true;
+                        mParts = allocPartsBuffer(static_cast<size_t>(mLastPart) + 1, 1);
+                        if (mParts == nullptr)
+                        {
+                            free();
+                            answer["buf"]["error"] = "Buf wasn't created " + std::to_string(size);
+                        }
+                        else
+                        {
+                            answer["buf"]["ok"] = "buffer was loaded from " + fname;
+                            answer["buf"]["size"] = mSize;
+                            answer["buf"]["part"] = mPart;
+                            mRead = true;
+                        }
                     }
                     else
                     {

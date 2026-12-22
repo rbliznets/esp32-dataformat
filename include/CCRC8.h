@@ -31,7 +31,7 @@ public:
 	  \param[in] size Data size in bytes.
 	  \return true if CRC calculated correctly (checksum is valid), false if data is corrupted.
 	*/
-	static bool Check(uint8_t *data, uint16_t size);
+	static bool Check(const uint8_t *data, uint16_t size);
 
 	/// Calculate CRC-8 for data.
 	/*!
@@ -43,5 +43,5 @@ public:
 	  \param[in] size Data size in bytes.
 	  \param[out] crc Pointer to variable where CRC calculation result will be written.
 	*/
-	static void Create(uint8_t *data, uint16_t size, uint8_t *crc);
+	static void Create(const uint8_t *data, uint16_t size, uint8_t *crc);
 };

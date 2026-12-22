@@ -60,6 +60,7 @@ inline void closedir(DIR *) {}
 inline int rmdir(const char *) { std::abort(); }
 inline int truncate(const char *, int) { std::abort(); }
 using nvs_handle_t = int;
+using nvs_open_mode_t = int;
 struct nvs_stats_t { size_t used_entries, free_entries; };
 constexpr int NVS_READONLY = 0;
 constexpr int NVS_READWRITE = 1;
@@ -68,7 +69,9 @@ esp_err_t nvs_flash_init_partition(const char *);
 esp_err_t nvs_flash_erase();
 esp_err_t nvs_flash_erase_partition(const char *);
 esp_err_t nvs_flash_deinit();
+esp_err_t nvs_flash_deinit_partition(const char *);
 esp_err_t nvs_open(const char *, int, nvs_handle_t *);
+esp_err_t nvs_open_from_partition(const char *, const char *, nvs_open_mode_t, nvs_handle_t *);
 inline void nvs_close(nvs_handle_t) {}
 inline esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
 inline esp_err_t nvs_get_stats(const char *, nvs_stats_t *) { return ESP_FAIL; }

@@ -41,11 +41,14 @@ const uint8_t CCRC8::CRCTable[256] =
  * Uses CRC-8 polynomial and initial value 0xFF.
  */
 #ifdef CONFIG_CRC_IN_RAM
-bool IRAM_ATTR CCRC8::Check(uint8_t *data, uint16_t size)
+bool IRAM_ATTR CCRC8::Check(const uint8_t *data, uint16_t size)
 #else
-bool CCRC8::Check(uint8_t *data, uint16_t size)
+bool CCRC8::Check(const uint8_t *data, uint16_t size)
 #endif
 {
+	if (data == nullptr && size > 0)
+		return false;
+
 	uint8_t crc = 0xff; // Initial CRC value
 
 	// Calculate CRC for all data bytes
@@ -70,18 +73,22 @@ bool CCRC8::Check(uint8_t *data, uint16_t size)
  * Uses CRC-8 polynomial and initial value 0xFF.
  */
 #ifdef CONFIG_CRC_IN_RAM
-void IRAM_ATTR CCRC8::Create(uint8_t *data, uint16_t size, uint8_t *crc)
+void IRAM_ATTR CCRC8::Create(const uint8_t *data, uint16_t size, uint8_t *crc)
 #else
-void CCRC8::Create(uint8_t *data, uint16_t size, uint8_t *crc)
+void CCRC8::Create(const uint8_t *data, uint16_t size, uint8_t *crc)
 #endif
 {
-	*crc = 0xff; // Set initial CRC value
+	if (crc == nullptr || (data == nullptr && size > 0))
+		return;
+
+	uint8_t c = 0xff; // Set initial CRC value
 
 	// Calculate CRC for all data bytes
 	for (uint16_t i = 0; i < size; i++)
 	{
 		// Use table for fast CRC calculation
 		// XOR current data byte with current CRC value
-		*crc = CRCTable[data[i] ^ (*crc)];
+		c = CRCTable[data[i] ^ c];
 	}
+	*crc = c;
 }

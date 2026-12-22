@@ -19,10 +19,10 @@ class CBufferSystem
 {
 protected:
 	uint8_t *mBuffer = nullptr;		///< Pointer to data buffer in memory
-	uint32_t mSize;					///< Total buffer size in bytes
+	uint32_t mSize = 0;				///< Total buffer size in bytes
 	uint16_t mPart = BUF_PART_SIZE; ///< Size of each buffer part in bytes
 	uint8_t *mParts = nullptr;		///< Array of part status flags (0 - empty, 1 - filled)
-	uint16_t mLastPart;				///< Index of last part in array (0-based)
+	uint16_t mLastPart = 0;			///< Index of last part in array (0-based)
 	bool mRead = false;				///< Flag indicating buffer loaded from file and ready for reading
 
 	/**
@@ -40,6 +40,12 @@ protected:
 	void free();
 
 public:
+	CBufferSystem() = default;
+	CBufferSystem(const CBufferSystem &) = delete;
+	CBufferSystem &operator=(const CBufferSystem &) = delete;
+	CBufferSystem(CBufferSystem &&) = delete;
+	CBufferSystem &operator=(CBufferSystem &&) = delete;
+
 	/// @brief Destructor of CBufferSystem class. Automatically frees buffer memory.
 	~CBufferSystem()
 	{

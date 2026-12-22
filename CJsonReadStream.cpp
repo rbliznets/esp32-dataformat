@@ -66,7 +66,7 @@ void CJsonReadStream::free()
  */
 void CJsonReadStream::append(const uint8_t *data, int size)
 {
-    if (mOverflow)
+    if (mOverflow || size <= 0)
         return;
 
     if (mBuf == nullptr)
@@ -93,7 +93,18 @@ void CJsonReadStream::append(const uint8_t *data, int size)
     }
 
     std::memcpy(&mBuf[mBufIndex], data, size);
-    mBufIndex += size;
+    mBufIndex = static_cast<uint16_t>(mBufIndex + size);
+}
+
+void CJsonReadStream::pushFrame(std::string frame)
+{
+    if (mStrings.size() >= kMaxQueuedStrings)
+    {
+        ESP_LOGW(TAG, "json queue limit (%u) reached, dropping oldest frame",
+                 static_cast<unsigned>(mStrings.size()));
+        mStrings.pop_front();
+    }
+    mStrings.push_back(std::move(frame));
 }
 
 /**
@@ -108,6 +119,9 @@ void CJsonReadStream::append(const uint8_t *data, int size)
  */
 bool CJsonReadStream::add(uint8_t *data, uint16_t size)
 {
+    if (data == nullptr || size == 0)
+        return (mCount != 0);
+
     int start = -1; // Index of current JSON object start in data (-1 - started in previous data)
     int i;
 
@@ -120,7 +134,7 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
             // Keep already queued frames, then notify the caller to drop its pending CRC.
             free();
             start = -1;
-            mStrings.emplace_back(1, static_cast<char>(mAbortByte));
+            pushFrame(std::string(1, static_cast<char>(mAbortByte)));
             continue;
         }
         if (mCount == 0)
@@ -175,7 +189,7 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
                 // The incomplete object is dropped, the number is returned as a complete string.
                 mMarkBuf[0] = '{';
                 mMarkBuf[mMark] = '}';
-                mStrings.push_back(std::string(mMarkBuf, mMark + 1));
+                pushFrame(std::string(mMarkBuf, mMark + 1));
                 mMark = 0;
                 mCount = 0;
                 mBufIndex = 0;
@@ -198,8 +212,8 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
 
                     if (!mOverflow)
                     {
-                        mBuf[mBufIndex] = 0;                          // Add string terminator
-                        mStrings.push_back(std::string((char *)mBuf)); // Add to list of found objects
+                        mBuf[mBufIndex] = 0; // Add string terminator
+                        pushFrame(std::string(reinterpret_cast<const char *>(mBuf), mBufIndex));
                     }
                     mBufIndex = 0;
                     mOverflow = false;

@@ -149,6 +149,8 @@ public:
 	 * - "reset": restart device
 	 * - "get":"status": return used/free space (bytes) of nvs; if nvs2 exists, also its used/free space and write-lock
 	 * - Work with variables of various types (u8, i8, i16, i32, u32, float, double)
+	 *   The write answer also contains "mode" - the area actually written (NVS_MAIN,
+	 *   NVS_BACKUP or NVS_BOTH). It is less than requested if nvs2 is absent or locked.
 	 *
 	 * @param[in] cmd JSON object with NVS commands (key "nvs" at root).
 	 * @param[out] answer JSON object with command execution results.

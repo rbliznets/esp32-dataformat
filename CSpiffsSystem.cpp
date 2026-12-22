@@ -12,16 +12,99 @@
 #include "CJsonReadStream.h"
 #include "esp_spiffs.h"
 #include "esp_log.h"
+#include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <ctime>
 #include <dirent.h>
 #include <string.h>
 #include <stdexcept>
+#include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string_view>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
 #include "esp_task_wdt.h"
 #include <filesystem>
 
 static const char *TAG = "spiffs"; ///< Tag for logging
+
+namespace
+{
+std::mutex mWriteQueueMutex;
+
+int hexNibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+bool decodeHexStrict(const std::string &hexString, std::vector<uint8_t> &out)
+{
+    if ((hexString.length() & 1) != 0)
+        return false;
+    std::vector<uint8_t> tmp(hexString.length() / 2);
+    for (size_t i = 0; i < tmp.size(); ++i)
+    {
+        const int hi = hexNibble(hexString[2 * i]);
+        const int lo = hexNibble(hexString[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        tmp[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    out = std::move(tmp);
+    return true;
+}
+
+bool isValidRelativePath(const std::string &path, bool allowEmpty = false)
+{
+    if (path.find('\0') != std::string::npos)
+        return false;
+    if (path.empty())
+        return allowEmpty;
+    if (path.front() == '/' || path.back() == '/')
+        return false;
+    if (path == "$")
+        return false;
+
+    size_t pos = 0;
+    while (pos < path.size())
+    {
+        const size_t slash = path.find('/', pos);
+        const size_t segLen = (slash == std::string::npos) ? (path.size() - pos) : (slash - pos);
+        if (segLen == 0)
+            return false;
+        const std::string_view seg(path.data() + pos, segLen);
+        if (seg == "." || seg == "..")
+            return false;
+        if (slash == std::string::npos)
+            break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+#if (CONFIG_SPIFFS_USE_MTIME == 1)
+bool toLocalTm(time_t t, struct tm &out)
+{
+#if defined(_WIN32)
+    return localtime_s(&out, &t) == 0;
+#else
+    return localtime_r(&t, &out) != nullptr;
+#endif
+}
+#endif
+} // namespace
 
 // Static list of SPIFFS event handlers
 // Stores pointers to functions that will be called at the beginning/end of write operations
@@ -40,7 +123,12 @@ std::list<onSpiffsWork *> CSpiffsSystem::mWriteQueue;
  */
 void CSpiffsSystem::writeEvent(bool lock)
 {
-    for (auto const &event : mWriteQueue)
+    std::vector<onSpiffsWork *> snapshot;
+    {
+        std::lock_guard<std::mutex> guard(mWriteQueueMutex);
+        snapshot.assign(mWriteQueue.begin(), mWriteQueue.end());
+    }
+    for (auto const &event : snapshot)
     {
         event(lock);
     }
@@ -58,6 +146,10 @@ void CSpiffsSystem::writeEvent(bool lock)
  */
 void CSpiffsSystem::addWriteEvent(onSpiffsWork *event)
 {
+    if (event == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> guard(mWriteQueueMutex);
     // Check for handler presence in list before adding
     for (auto &e : mWriteQueue)
     {
@@ -81,6 +173,7 @@ void CSpiffsSystem::addWriteEvent(onSpiffsWork *event)
  */
 void CSpiffsSystem::removeWriteEvent(onSpiffsWork *event)
 {
+    std::lock_guard<std::mutex> guard(mWriteQueueMutex);
     // Remove all occurrences of handler from list
     std::erase_if(mWriteQueue, [event](const auto &item)
                   { return item == event; });
@@ -149,6 +242,7 @@ bool CSpiffsSystem::init(bool check)
         if (ret != ESP_OK)
         {
             ESP_LOGE(TAG, "SPIFFS_check() failed (%s)", esp_err_to_name(ret));
+            esp_vfs_spiffs_unregister(conf.partition_label);
             return false;
         }
         else
@@ -171,7 +265,12 @@ bool CSpiffsSystem::init(bool check)
         // Attempt recovery through formatting
         ESP_LOGE(TAG, "Failed to get SPIFFS partition information (%s). Formatting...", esp_err_to_name(ret));
         ret = esp_spiffs_format(conf.partition_label);
-        return (ret == ESP_OK);
+        if (ret != ESP_OK)
+        {
+            esp_vfs_spiffs_unregister(conf.partition_label);
+            return false;
+        }
+        return true;
     }
     else
     {
@@ -235,18 +334,28 @@ bool CSpiffsSystem::endTransaction(bool log)
     else
     {
         std::string str = "/spiffs/";
+        std::vector<std::string> files;
+        while ((entry = readdir(dp)) != nullptr)
+        {
+            std::string fname = entry->d_name;
+            if (fname.empty() || fname == "." || fname == "..")
+                continue;
+            struct stat st;
+            if (stat((str + fname).c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+                continue;
+            files.push_back(std::move(fname));
+        }
+        closedir(dp);
 
         // Check for active transaction marker ($)
         FILE *f = std::fopen("/spiffs/$", "r");
         if (f == nullptr)
         {
             // Recovery mode: process remaining artifacts
-            while ((entry = readdir(dp)))
+            for (const auto &fname : files)
             {
-                std::string fname = entry->d_name;
-
                 // Delete temporary files with suffix $
-                if (fname[fname.length() - 1] == '$')
+                if (!fname.empty() && fname.back() == '$')
                 {
                     res = true; // File system was modified
                     if (log)
@@ -254,7 +363,7 @@ bool CSpiffsSystem::endTransaction(bool log)
                     std::remove((str + fname).c_str());
                 }
                 // Delete temporary files with suffix !
-                else if (fname[fname.length() - 1] == '!')
+                else if (!fname.empty() && fname.back() == '!')
                 {
                     res = true; // File system was modified
                     if (log)
@@ -262,53 +371,57 @@ bool CSpiffsSystem::endTransaction(bool log)
                     std::remove((str + fname).c_str());
                 }
             }
-            closedir(dp);
         }
         else
         {
             // Active transaction detected - complete operations
             std::fclose(f);
+            bool allOk = true;
 
-            // Process all files in directory
-            while ((entry = readdir(dp)))
+            // Phase 1: process files with suffix ! (delete)
+            for (const auto &fname : files)
             {
-                std::string fname = entry->d_name;
-
-                // Process files with suffix ! (delete)
-                if ((fname.length() > 1) && (fname[fname.length() - 1] == '!'))
+                if ((fname.length() > 1) && (fname.back() == '!'))
                 {
                     std::string fname2 = fname.substr(0, fname.length() - 1);
 
                     // Delete original file
                     if (log)
                         ESP_LOGI(TAG, "remove %s", (str + fname2).c_str());
-                    std::remove((str + fname2).c_str());
-                    // ESP_LOGI(TAG, "remove file %s", fname2.c_str());
+                    if (std::remove((str + fname2).c_str()) != 0 && errno != ENOENT)
+                    {
+                        ESP_LOGE(TAG, "Failed to remove file %s", fname2.c_str());
+                        allOk = false;
+                    }
 
                     // Delete temporary file
                     if (log)
                         ESP_LOGI(TAG, "remove %s", (str + fname).c_str());
-                    if (std::remove((str + fname).c_str()) != 0)
+                    if (std::remove((str + fname).c_str()) != 0 && errno != ENOENT)
                     {
                         ESP_LOGE(TAG, "Failed to remove file %s",
                                  fname.c_str());
+                        allOk = false;
                     }
                 }
             }
-            closedir(dp);
-            dp = opendir("/spiffs");
-            while ((entry = readdir(dp)))
+
+            // Phase 2: process files with suffix $ (rename)
+            for (const auto &fname : files)
             {
-                std::string fname = entry->d_name;
-                // Process files with suffix $ (rename)
-                if ((fname.length() > 1) && (fname[fname.length() - 1] == '$'))
+                if ((fname.length() > 1) && (fname.back() == '$'))
                 {
                     std::string fname2 = fname.substr(0, fname.length() - 1);
 
                     // Delete original file before rename
                     if (log)
                         ESP_LOGI(TAG, "remove %s", (str + fname2).c_str());
-                    std::remove((str + fname2).c_str());
+                    if (std::remove((str + fname2).c_str()) != 0 && errno != ENOENT)
+                    {
+                        ESP_LOGE(TAG, "Failed to remove file %s", fname2.c_str());
+                        allOk = false;
+                        continue;
+                    }
 
                     // Rename temporary file
                     if (log)
@@ -317,15 +430,25 @@ bool CSpiffsSystem::endTransaction(bool log)
                     {
                         ESP_LOGE(TAG, "Failed to rename file %s to %s",
                                  fname.c_str(), fname2.c_str());
+                        allOk = false;
                     }
                 }
             }
-            closedir(dp);
 
-            // Remove transaction marker
-            if (log)
-                ESP_LOGI(TAG, "remove /spiffs/$");
-            std::remove("/spiffs/$");
+            // Remove transaction marker only if all operations succeeded
+            if (allOk)
+            {
+                if (log)
+                    ESP_LOGI(TAG, "remove /spiffs/$");
+                if (std::remove("/spiffs/$") != 0 && errno != ENOENT)
+                {
+                    ESP_LOGE(TAG, "Failed to remove /spiffs/$");
+                }
+            }
+            else
+            {
+                ESP_LOGE(TAG, "Transaction incomplete, keeping /spiffs/$");
+            }
             res = true;
         }
     }
@@ -348,13 +471,15 @@ bool CSpiffsSystem::endTransaction(bool log)
  * \note File opens in "a" mode for appending
  * \warning Doesn't guarantee atomicity on power failures
  */
-bool CSpiffsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t size)
+bool CSpiffsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t size, bool overwrite)
 {
+    if (fileName == nullptr || (data == nullptr && size > 0))
+        return false;
+
     // Notify handlers about start of operation
     writeEvent(true);
 
-    // Open file for appending
-    FILE *f = std::fopen(fileName, "a");
+    FILE *f = std::fopen(fileName, overwrite ? "wb" : "ab");
     if (f == nullptr)
     {
         // Notify handlers about end of operation
@@ -365,20 +490,15 @@ bool CSpiffsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t si
     else
     {
         // Write data to file
-        if (std::fwrite(data, 1, size, f) != size)
+        const bool writeOk = (size == 0) || (std::fwrite(data, 1, size, f) == size);
+        const bool closeOk = (std::fclose(f) == 0);
+        writeEvent(false);
+        if (!writeOk || !closeOk)
         {
-            std::fclose(f);
-            writeEvent(false);
-            ESP_LOGE(TAG, "Failed to write to file %s(%ld)", fileName, size);
+            ESP_LOGE(TAG, "Failed to write to file %s(%lu)", fileName, static_cast<unsigned long>(size));
             return false;
         }
-        else
-        {
-            std::fclose(f);
-            // Notify handlers about end of operation
-            writeEvent(false);
-            return true;
-        }
+        return true;
     }
 }
 
@@ -393,47 +513,54 @@ bool CSpiffsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t si
  */
 uint16_t CSpiffsSystem::clearDir(const char *dirName)
 {
+    if (dirName == nullptr)
+        return 0;
+
     uint16_t res = 0;     // Counter for successfully cleared files
     struct dirent *entry; // Pointer to directory entry
-    DIR *dp;              // Pointer to directory descriptor
-
-    // writeEvent(true); // Signal start of write operation
-
-    dp = opendir(dirName); // Open directory for reading
+    DIR *dp = opendir(dirName); // Open directory for reading
     if (dp != nullptr)
     {
-        std::list<std::string> transFiles;
-        while ((entry = readdir(dp)))
+        std::vector<std::string> files;
+        std::set<std::string> transFiles;
+
+        while ((entry = readdir(dp)) != nullptr)
         {
             std::string str = entry->d_name;
-            if ((str.length() > 1) && (str[str.length() - 1] == '$'))
+            if (str.empty() || str == "." || str == "..")
+                continue;
+
+            std::string fullPath = dirName;
+            fullPath += "/" + str;
+            struct stat st;
+            if (stat(fullPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+                continue;
+
+            if ((str.length() > 1) && (str.back() == '$'))
             {
-                transFiles.push_back(str.substr(0, str.length() - 1));
+                transFiles.insert(str.substr(0, str.length() - 1));
+            }
+            else if (!str.empty() && (str.back() != '!') && (str.back() != '$'))
+            {
+                files.push_back(std::move(str));
             }
         }
         closedir(dp);
-        dp = opendir(dirName);
-        while ((entry = readdir(dp)))
+
+        for (const auto &str : files)
         {
-            std::string str = entry->d_name;
-            auto it = std::find(transFiles.begin(), transFiles.end(), str);
-            if (it != transFiles.end())
+            if (transFiles.find(str) != transFiles.end())
                 continue;
 
-            // Check that file name is longer than 1 character and doesn't end with '!' or '$'
-            if ((str.length() > 1) && (str[str.length() - 1] != '!') && (str[str.length() - 1] != '$'))
+            std::string fname = dirName;
+            fname += "/" + str + "!";
+            FILE *f = std::fopen(fname.c_str(), "w");
+            if (f != nullptr)
             {
-                std::string fname = dirName;
-                fname += "/" + str + "!";
-                FILE *f = std::fopen(fname.c_str(), "w"); // Open file in write mode (truncates file to 0 bytes)
-                if (f != nullptr)
-                {
-                    std::fclose(f); // Close file
-                    res++;          // Increment cleared file counter
-                }
+                if (std::fclose(f) == 0)
+                    res++;
             }
         }
-        closedir(dp); // Close directory after reading
     }
 
     // writeEvent(false); // Signal end of write operation
@@ -468,19 +595,36 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         if (cmd["spiffs"].contains("ls") && cmd["spiffs"]["ls"].is_string())
         {
             std::string fname = cmd["spiffs"]["ls"].template get<std::string>();
+            if (!isValidRelativePath(fname, true))
+            {
+                answer["spiffs"]["error"] = "Invalid path";
+                return;
+            }
             std::string fname2 = "/spiffs";
             answer["spiffs"]["root"] = fname;
 
-            int offset = 0;
-            int count = -1;
+            uint64_t offset = 0;
+            bool hasCount = false;
+            uint64_t count = 0;
             // Get pagination parameters
-            if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
+            if (cmd["spiffs"].contains("offset"))
             {
-                offset = cmd["spiffs"]["offset"].template get<int>();
+                if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid offset";
+                    return;
+                }
+                offset = cmd["spiffs"]["offset"].template get<uint64_t>();
             }
-            if (cmd["spiffs"].contains("count") && cmd["spiffs"]["count"].is_number_unsigned())
+            if (cmd["spiffs"].contains("count"))
             {
-                count = cmd["spiffs"]["count"].template get<int>();
+                if (!cmd["spiffs"]["count"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid count";
+                    return;
+                }
+                hasCount = true;
+                count = cmd["spiffs"]["count"].template get<uint64_t>();
             }
 
             // Form complete path
@@ -504,36 +648,48 @@ void CSpiffsSystem::command(json &cmd, json &answer)
             {
                 fname2 += "/";
                 answer["spiffs"]["files"] = json::array();
+                uint64_t remainingOffset = offset;
+                uint64_t remainingCount = count;
 
                 // Scan directory contents
-                while ((entry = readdir(dp)))
+                while ((entry = readdir(dp)) != nullptr)
                 {
+                    if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0)
+                        continue;
                     char *result;
                     if ((result = std::strchr(entry->d_name, '/')) == nullptr)
                     {
-                        offset--;
-                        if (offset < 0)
+                        if (remainingOffset > 0)
                         {
-                            if (count != 0)
+                            --remainingOffset;
+                        }
+                        else if (!hasCount || remainingCount > 0)
+                        {
+                            if (hasCount)
+                                --remainingCount;
+                            struct stat buf;
+                            int res = stat((fname2 + entry->d_name).c_str(), &buf);
+                            int32_t sz = -1;
+                            if (res == 0)
                             {
-                                count--;
-                                struct stat buf;
-                                int res = stat((fname2 + entry->d_name).c_str(), &buf);
-                                int32_t sz = -1;
-                                if (res == 0)
-                                {
-                                    sz = buf.st_size;
-                                }
-                                json fl;
-                                fl["name"] = entry->d_name;
-                                fl["size"] = sz;
-#if (CONFIG_SPIFFS_USE_MTIME == 1)
-                                char tmp[32];
-                                strftime(tmp, 32, "%Y.%m.%d %H:%M:%S", localtime(&buf.st_mtime));
-                                fl["modify"] = tmp;
-#endif
-                                answer["spiffs"]["files"].push_back(fl);
+                                sz = static_cast<int32_t>(buf.st_size);
                             }
+                            json fl;
+                            fl["name"] = entry->d_name;
+                            fl["size"] = sz;
+#if (CONFIG_SPIFFS_USE_MTIME == 1)
+                            if (res == 0)
+                            {
+                                struct tm tmBuf;
+                                char tmp[32];
+                                if (toLocalTm(buf.st_mtime, tmBuf) &&
+                                    std::strftime(tmp, sizeof(tmp), "%Y.%m.%d %H:%M:%S", &tmBuf) > 0)
+                                {
+                                    fl["modify"] = tmp;
+                                }
+                            }
+#endif
+                            answer["spiffs"]["files"].push_back(fl);
                         }
                     }
                     else
@@ -556,19 +712,22 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                 // Add information about subdirectories
                 for (const auto &[key, value] : dirs)
                 {
-                    offset--;
-                    if (offset < 0)
+                    if (remainingOffset > 0)
                     {
-                        if (count != 0)
-                        {
-                            count--;
-                            json fl;
-                            fl["name"] = key;
-                            fl["count"] = value;
-                            answer["spiffs"]["files"].push_back(fl);
-                        }
-                        else
-                            break;
+                        --remainingOffset;
+                    }
+                    else if (!hasCount || remainingCount > 0)
+                    {
+                        if (hasCount)
+                            --remainingCount;
+                        json fl;
+                        fl["name"] = key;
+                        fl["count"] = value;
+                        answer["spiffs"]["files"].push_back(fl);
+                    }
+                    else
+                    {
+                        break;
                     }
                 }
             }
@@ -577,10 +736,47 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("rd") && cmd["spiffs"]["rd"].is_string())
         {
             std::string fname = cmd["spiffs"]["rd"].template get<std::string>();
-            std::string str = "/spiffs/" + fname;
-            FILE *f = std::fopen(str.c_str(), "r");
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
+            uint64_t offset = 0;
+            if (cmd["spiffs"].contains("offset"))
+            {
+                if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid offset";
+                    return;
+                }
+                offset = cmd["spiffs"]["offset"].template get<uint64_t>();
+            }
+            if (offset > static_cast<uint64_t>(LONG_MAX))
+            {
+                answer["spiffs"]["error"] = "Offset out of range";
+                return;
+            }
+            size_t size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE / 2;
+            if (cmd["spiffs"].contains("size"))
+            {
+                if (!cmd["spiffs"]["size"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid size";
+                    return;
+                }
+                const uint64_t reqSize = cmd["spiffs"]["size"].template get<uint64_t>();
+                if (reqSize > static_cast<uint64_t>(CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE))
+                {
+                    answer["spiffs"]["error"] = "Size exceeds limit";
+                    return;
+                }
+                size = static_cast<size_t>(reqSize);
+            }
 
-            if (f == nullptr)
+            std::string str = "/spiffs/" + fname;
+            std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(str.c_str(), "rb"), &std::fclose);
+
+            if (!f)
             {
                 ESP_LOGW(TAG, "Failed to open file %s", fname.c_str());
                 answer["spiffs"]["error"] = "Failed to open file " + fname;
@@ -588,38 +784,29 @@ void CSpiffsSystem::command(json &cmd, json &answer)
             else
             {
                 answer["spiffs"]["fr"] = fname;
-                int offset = 0;
-                // Get read parameters
-                if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
-                {
-                    offset = cmd["spiffs"]["offset"].template get<int>();
-                }
                 if (offset != 0)
                 {
                     answer["spiffs"]["offset"] = offset;
                 }
-                int size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE / 2;
-                if (cmd["spiffs"].contains("size") && cmd["spiffs"]["size"].is_number_unsigned())
+                if (std::fseek(f.get(), static_cast<long>(offset), SEEK_SET) != 0)
                 {
-                    size = cmd["spiffs"]["size"].template get<int>();
+                    answer["spiffs"]["error"] = "Failed to seek file " + fname;
+                    return;
                 }
 
-                uint8_t *data = new uint8_t[size];
-                str = "";
-
-                // Read data from specified offset
-                std::fseek(f, offset, SEEK_SET);
-                size = std::fread(data, 1, size, f);
-                std::fclose(f);
+                std::vector<uint8_t> data(size);
+                const size_t nread = (size > 0) ? std::fread(data.data(), 1, size, f.get()) : 0;
+                f.reset();
 
                 // Convert binary data to HEX string
-                char tmp[4];
-                for (size_t i = 0; i < size; i++)
+                static constexpr char kHex[] = "0123456789abcdef";
+                str.clear();
+                str.reserve(nread * 2);
+                for (size_t i = 0; i < nread; i++)
                 {
-                    std::sprintf(tmp, "%02x", data[i]);
-                    str += tmp;
+                    str.push_back(kHex[data[i] >> 4]);
+                    str.push_back(kHex[data[i] & 0x0F]);
                 }
-                delete[] data;
                 answer["spiffs"]["data"] = str;
             }
         }
@@ -627,6 +814,11 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("rm") && cmd["spiffs"]["rm"].is_string())
         {
             std::string fname = cmd["spiffs"]["rm"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
             writeEvent(true);
 
@@ -648,18 +840,27 @@ void CSpiffsSystem::command(json &cmd, json &answer)
 
             if (fname == "end")
             {
-                writeEvent(true);
+                std::vector<std::string> clearDirs;
                 if (cmd["spiffs"].contains("clear") && cmd["spiffs"]["clear"].is_array())
                 {
                     for (auto &[key, val] : cmd["spiffs"]["clear"].items())
                     {
                         if (val.is_string())
                         {
-                            std::string str = "/spiffs/";
-                            str += val.template get<std::string>();
-                            clearDir(str.c_str());
+                            std::string dir = val.template get<std::string>();
+                            if (!isValidRelativePath(dir, false))
+                            {
+                                answer["spiffs"]["error"] = "Invalid directory path";
+                                return;
+                            }
+                            clearDirs.push_back("/spiffs/" + dir);
                         }
                     }
+                }
+                writeEvent(true);
+                for (const auto &dirPath : clearDirs)
+                {
+                    clearDir(dirPath.c_str());
                 }
                 FILE *f = std::fopen("/spiffs/$", "w");
                 if (f == nullptr)
@@ -672,10 +873,18 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                 }
                 else
                 {
-                    std::fclose(f);
-                    endTransaction();
-                    writeEvent(false);
-                    answer["spiffs"]["trans"] = "end";
+                    if (std::fclose(f) != 0)
+                    {
+                        writeEvent(false);
+                        ESP_LOGE(TAG, "Failed to flush transaction marker");
+                        answer["spiffs"]["error"] = "Failed to create transaction marker";
+                    }
+                    else
+                    {
+                        endTransaction();
+                        writeEvent(false);
+                        answer["spiffs"]["trans"] = "end";
+                    }
                 }
             }
             else if (fname == "cancel")
@@ -696,30 +905,27 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         {
             std::string fname = cmd["spiffs"]["old"].template get<std::string>();
             std::string fname2 = cmd["spiffs"]["new"].template get<std::string>();
+            if (!isValidRelativePath(fname, false) || !isValidRelativePath(fname2, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
             std::string str2 = "/spiffs/" + fname2;
             writeEvent(true);
 
             if (std::filesystem::exists(str.c_str()))
             {
-                if (std::filesystem::exists(str2.c_str()))
+                if (fname == fname2)
                 {
-                    std::remove(str2.c_str());
-                    if (std::rename(str.c_str(), str2.c_str()) != 0)
-                    {
-                        writeEvent(false);
-                        ESP_LOGW(TAG, "Failed to rename file %s to %s", fname.c_str(), fname2.c_str());
-                        answer["spiffs"]["error"] = "Failed to rename file " + fname + " to " + fname2;
-                    }
-                    else
-                    {
-                        writeEvent(false);
-                        answer["spiffs"]["fold"] = fname;
-                        answer["spiffs"]["fnew"] = fname2;
-                    }
+                    writeEvent(false);
+                    answer["spiffs"]["fold"] = fname;
+                    answer["spiffs"]["fnew"] = fname2;
                 }
                 else
                 {
+                    if (std::filesystem::exists(str2.c_str()))
+                        std::remove(str2.c_str());
                     if (std::rename(str.c_str(), str2.c_str()) != 0)
                     {
                         writeEvent(false);
@@ -750,40 +956,45 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("wr") && cmd["spiffs"]["wr"].is_string())
         {
             std::string fname = cmd["spiffs"]["wr"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
             if (cmd["spiffs"].contains("data") && cmd["spiffs"]["data"].is_string())
             {
+                uint64_t offset = 0;
+                if (cmd["spiffs"].contains("offset"))
+                {
+                    if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                    {
+                        answer["spiffs"]["error"] = "Invalid offset";
+                        return;
+                    }
+                    offset = cmd["spiffs"]["offset"].template get<uint64_t>();
+                }
+                if (offset > static_cast<uint64_t>(LONG_MAX) ||
+                    offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
+                {
+                    answer["spiffs"]["error"] = "Offset out of range";
+                    return;
+                }
+
                 std::string hexString = cmd["spiffs"]["data"].template get<std::string>();
                 if ((hexString.length() & 1) != 0)
                 {
                     answer["spiffs"]["error"] = "Odd hex string length";
                     return;
                 }
-                std::vector<uint8_t> data(hexString.length() / 2);
-
-                // Convert HEX string to binary data
-                for (size_t i = 0; i < hexString.length(); i += 2)
+                std::vector<uint8_t> data;
+                if (!decodeHexStrict(hexString, data))
                 {
-                    std::string byteStr = hexString.substr(i, 2);
-                    try
-                    {
-                        // Convert the two-character hex string to an integer with base 16
-                        uint8_t byteValue = static_cast<uint8_t>(std::stoi(byteStr, nullptr, 16));
-                        data[i >> 1] = byteValue;
-                    }
-                    catch (const std::invalid_argument &e)
-                    {
-                        answer["spiffs"]["error"] = "Invalid hex character in string: " + byteStr;
-                        return;
-                    }
-                    catch (const std::out_of_range &e)
-                    {
-                        answer["spiffs"]["error"] = "Hex value out of range for uint8_t: " + byteStr;
-                        return;
-                    }
+                    answer["spiffs"]["error"] = "Invalid hex character in string";
+                    return;
                 }
                 writeEvent(true);
-                FILE *f = std::fopen(str.c_str(), "a");
+                FILE *f = std::fopen(str.c_str(), "ab");
 
                 if (f == nullptr)
                 {
@@ -793,20 +1004,28 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                 }
                 else
                 {
-                    int offset = 0;
-                    long fsize = std::ftell(f);
-                    // Get write parameters
-                    if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
+                    long fsize = (std::fseek(f, 0, SEEK_END) == 0) ? std::ftell(f) : -1;
+                    if (fsize < 0)
                     {
-                        offset = cmd["spiffs"]["offset"].template get<int>();
+                        std::fclose(f);
+                        writeEvent(false);
+                        ESP_LOGW(TAG, "Failed to get size of file %s", fname.c_str());
+                        answer["spiffs"]["error"] = "Failed to get size of file " + fname;
+                        return;
                     }
 
                     // Truncate file if necessary
-                    if (offset < fsize)
+                    if (offset < static_cast<uint64_t>(fsize))
                     {
                         std::fclose(f);
-                        truncate(str.c_str(), offset);
-                        f = std::fopen(str.c_str(), "a");
+                        if (truncate(str.c_str(), static_cast<off_t>(offset)) != 0)
+                        {
+                            writeEvent(false);
+                            ESP_LOGW(TAG, "Failed to truncate file %s", fname.c_str());
+                            answer["spiffs"]["error"] = "Failed to truncate file " + fname;
+                            return;
+                        }
+                        f = std::fopen(str.c_str(), "ab");
                         if (f == nullptr)
                         {
                             writeEvent(false);
@@ -814,20 +1033,23 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                             answer["spiffs"]["error"] = "Failed to open file " + fname;
                             return;
                         }
-                        fsize = offset;
+                        fsize = static_cast<long>(offset);
                         answer["spiffs"]["rewrite"] = true;
                     }
 
                     // Check offset correctness
-                    if (offset != fsize)
+                    if (offset != static_cast<uint64_t>(fsize))
                     {
-                        ESP_LOGW(TAG, "Wrong offset of file %s(%d)", fname.c_str(), offset);
+                        ESP_LOGW(TAG, "Wrong offset of file %s(%llu)", fname.c_str(), static_cast<unsigned long long>(offset));
                         answer["spiffs"]["error"] = "Wrong offset of file " + fname + "(" + std::to_string(fsize) + ")";
+                        std::fclose(f);
                     }
                     else
                     {
                         // Write data to file
-                        if (std::fwrite(data.data(), 1, data.size(), f) != data.size())
+                        const bool writeOk = data.empty() || (std::fwrite(data.data(), 1, data.size(), f) == data.size());
+                        const bool closeOk = (std::fclose(f) == 0);
+                        if (!writeOk || !closeOk)
                         {
                             ESP_LOGW(TAG, "Failed to write to file %s(%d)", fname.c_str(), data.size());
                             answer["spiffs"]["error"] = "Failed to write to file " + fname;
@@ -842,7 +1064,6 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                             answer["spiffs"]["size"] = data.size();
                         }
                     }
-                    std::fclose(f);
                     writeEvent(false);
                 }
             }
@@ -855,6 +1076,11 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("ct") && cmd["spiffs"]["ct"].is_string() && cmd["spiffs"].contains("text") && cmd["spiffs"]["text"].is_string())
         {
             std::string fname = cmd["spiffs"]["ct"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string fname2 = cmd["spiffs"]["text"].template get<std::string>();
             std::string str = "/spiffs/" + fname;
             writeEvent(true);
@@ -869,7 +1095,10 @@ void CSpiffsSystem::command(json &cmd, json &answer)
             else
             {
                 // Write text to file
-                if (std::fwrite(fname2.c_str(), 1, fname2.length(), f) != fname2.length())
+                const bool writeOk = fname2.empty() || (std::fwrite(fname2.c_str(), 1, fname2.length(), f) == fname2.length());
+                const long pos = writeOk ? std::ftell(f) : -1;
+                const bool closeOk = (std::fclose(f) == 0);
+                if (!writeOk || !closeOk || pos < 0)
                 {
                     ESP_LOGW(TAG, "Failed to write to file %s(%d)", fname.c_str(), fname2.length());
                     answer["spiffs"]["error"] = "Failed to write to file " + fname;
@@ -877,9 +1106,8 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                 else
                 {
                     answer["spiffs"]["tc"] = fname;
-                    answer["spiffs"]["size"] = std::to_string(std::ftell(f));
+                    answer["spiffs"]["size"] = std::to_string(pos);
                 }
-                std::fclose(f);
                 writeEvent(false);
             }
         }
@@ -887,6 +1115,11 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("at") && cmd["spiffs"]["at"].is_string() && cmd["spiffs"].contains("text") && cmd["spiffs"]["text"].is_string())
         {
             std::string fname = cmd["spiffs"]["at"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string fname2 = cmd["spiffs"]["text"].template get<std::string>();
             std::string str = "/spiffs/" + fname;
             writeEvent(true);
@@ -901,7 +1134,10 @@ void CSpiffsSystem::command(json &cmd, json &answer)
             else
             {
                 // Append text to end of file
-                if (std::fwrite(fname2.c_str(), 1, fname2.length(), f) != fname2.length())
+                const bool writeOk = fname2.empty() || (std::fwrite(fname2.c_str(), 1, fname2.length(), f) == fname2.length());
+                const long pos = writeOk ? std::ftell(f) : -1;
+                const bool closeOk = (std::fclose(f) == 0);
+                if (!writeOk || !closeOk || pos < 0)
                 {
                     ESP_LOGW(TAG, "Failed to write to file %s(%d)", fname.c_str(), fname2.length());
                     answer["spiffs"]["error"] = "Failed to write to file " + fname;
@@ -909,9 +1145,8 @@ void CSpiffsSystem::command(json &cmd, json &answer)
                 else
                 {
                     answer["spiffs"]["ta"] = fname;
-                    answer["spiffs"]["size"] = std::to_string(std::ftell(f));
+                    answer["spiffs"]["size"] = std::to_string(pos);
                 }
-                std::fclose(f);
                 writeEvent(false);
             }
         }
@@ -919,10 +1154,47 @@ void CSpiffsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("rt") && cmd["spiffs"]["rt"].is_string())
         {
             std::string fname = cmd["spiffs"]["rt"].template get<std::string>();
-            std::string str = "/spiffs/" + fname;
-            FILE *f = std::fopen(str.c_str(), "r");
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
+            uint64_t offset = 0;
+            if (cmd["spiffs"].contains("offset"))
+            {
+                if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid offset";
+                    return;
+                }
+                offset = cmd["spiffs"]["offset"].template get<uint64_t>();
+            }
+            if (offset > static_cast<uint64_t>(LONG_MAX))
+            {
+                answer["spiffs"]["error"] = "Offset out of range";
+                return;
+            }
+            size_t size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE;
+            if (cmd["spiffs"].contains("size"))
+            {
+                if (!cmd["spiffs"]["size"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid size";
+                    return;
+                }
+                const uint64_t reqSize = cmd["spiffs"]["size"].template get<uint64_t>();
+                if (reqSize > static_cast<uint64_t>(CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE))
+                {
+                    answer["spiffs"]["error"] = "Size exceeds limit";
+                    return;
+                }
+                size = static_cast<size_t>(reqSize);
+            }
 
-            if (f == nullptr)
+            std::string str = "/spiffs/" + fname;
+            std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(str.c_str(), "rb"), &std::fclose);
+
+            if (!f)
             {
                 ESP_LOGW(TAG, "Failed to open file %s", fname.c_str());
                 answer["spiffs"]["error"] = "Failed to open file " + fname;
@@ -930,31 +1202,21 @@ void CSpiffsSystem::command(json &cmd, json &answer)
             else
             {
                 answer["spiffs"]["tr"] = fname;
-                int offset = 0;
-                // Get read parameters
-                if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
-                {
-                    offset = cmd["spiffs"]["offset"].template get<int>();
-                }
                 if (offset != 0)
                 {
                     answer["spiffs"]["offset"] = offset;
                 }
-                int size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE;
-                if (cmd["spiffs"].contains("size") && cmd["spiffs"]["size"].is_number_unsigned())
+                if (std::fseek(f.get(), static_cast<long>(offset), SEEK_SET) != 0)
                 {
-                    size = cmd["spiffs"]["size"].template get<int>();
+                    answer["spiffs"]["error"] = "Failed to seek file " + fname;
+                    return;
                 }
-                uint8_t *data = new uint8_t[size + 1];
-                // Read text from specified offset
-                std::fseek(f, offset, SEEK_SET);
-                size = std::fread(data, 1, size, f);
-                std::fclose(f);
-                data[size] = 0;
-                std::string str((const char *)data);
-                delete[] data;
+                std::string text(size, '\0');
+                const size_t nread = (size > 0) ? std::fread(text.data(), 1, size, f.get()) : 0;
+                f.reset();
+                text.resize(nread);
 
-                answer["spiffs"]["text"] = str;
+                answer["spiffs"]["text"] = text;
             }
         }
         else if (cmd["spiffs"].contains("gc") && cmd["spiffs"]["gc"].is_number_unsigned())

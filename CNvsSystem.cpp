@@ -11,7 +11,9 @@
 #include "esp_log.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_partition.h"
@@ -34,6 +36,39 @@ namespace
 // Trial startup keeps public NVS access disabled while the real SDK storage
 // objects are being prepared, and until the image has been confirmed.
 std::atomic_bool probeOnly{false};
+
+esp_err_t openPartitionHandle(const char *part, nvs_open_mode_t mode, nvs_handle_t *h)
+{
+	return nvs_open_from_partition(part, part, mode, h);
+}
+
+int hexNibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	return -1;
+}
+
+bool decodeHexStrict(const std::string &hexString, std::vector<uint8_t> &out)
+{
+	if ((hexString.length() & 1) != 0)
+		return false;
+	std::vector<uint8_t> tmp(hexString.length() / 2);
+	for (size_t i = 0; i < tmp.size(); ++i)
+	{
+		const int hi = hexNibble(hexString[2 * i]);
+		const int lo = hexNibble(hexString[2 * i + 1]);
+		if (hi < 0 || lo < 0)
+			return false;
+		tmp[i] = static_cast<uint8_t>((hi << 4) | lo);
+	}
+	out = std::move(tmp);
+	return true;
+}
 
 // ESP-IDF NVS on-flash page header layout (nvs_page.hpp / nvs_constants.h).
 // Raw reads inspect only storage structure and never try to repair it.
@@ -124,7 +159,7 @@ esp_err_t probePartition(const char *label)
 bool CNvsSystem::writeStringToNamespace(const char *ns, const std::string &key, const std::string &value)
 {
 	nvs_handle_t nvs_handle;
-	esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs_handle);
+	esp_err_t err = openPartitionHandle(ns, NVS_READWRITE, &nvs_handle);
 	if (err != ESP_OK)
 	{
 		ESP_LOGE(TAG, "Failed to open NVS namespace %s: %s", ns, esp_err_to_name(err));
@@ -160,7 +195,7 @@ bool CNvsSystem::writeStringToNamespace(const char *ns, const std::string &key, 
 bool CNvsSystem::writeBlobToNamespace(const char *ns, const std::string &key, const uint8_t *data, size_t length)
 {
 	nvs_handle_t nvs_handle;
-	esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs_handle);
+	esp_err_t err = openPartitionHandle(ns, NVS_READWRITE, &nvs_handle);
 	if (err != ESP_OK)
 	{
 		ESP_LOGE(TAG, "Failed to open NVS namespace %s: %s", ns, esp_err_to_name(err));
@@ -267,48 +302,47 @@ uint16_t CNvsSystem::restoreString(const std::string &name, std::string &value, 
 	if (probeOnly)
 		return NVS_NONE;
 
-	nvs_handle_t nvs_handle;
-	esp_err_t err;
+	auto readFromPart = [&name](const char *part, std::string &out) -> bool {
+		nvs_handle_t nvs_handle;
+		esp_err_t err = openPartitionHandle(part, NVS_READONLY, &nvs_handle);
+		if (err != ESP_OK)
+			return false;
 
-	// Reading from main storage
-	err = nvs_open("nvs", NVS_READONLY, &nvs_handle);
-	if (err == ESP_OK)
-	{
 		size_t len = 0;
 		err = nvs_get_str(nvs_handle, name.c_str(), nullptr, &len);
+		std::vector<char> buf;
 		if (err == ESP_OK)
 		{
-			value.resize(len - 1); // -1 for null-terminator
-			err = nvs_get_str(nvs_handle, name.c_str(), value.data(), &len);
+			if (len == 0)
+			{
+				err = ESP_ERR_INVALID_SIZE;
+			}
+			else
+			{
+				buf.resize(len);
+				err = nvs_get_str(nvs_handle, name.c_str(), buf.data(), &len);
+			}
 		}
 		nvs_close(nvs_handle);
-		if (err == ESP_OK)
+		if (err == ESP_OK && len > 0)
 		{
-			return NVS_MAIN;
+			const size_t strLen = (buf[len - 1] == '\0') ? (len - 1) : len;
+			out.assign(buf.data(), strLen);
+			return true;
 		}
-	}
+		return false;
+	};
+
+	// Reading from main storage
+	if (readFromPart("nvs", value))
+		return NVS_MAIN;
 
 	// Reading from backup storage
-	if (nvs2)
+	if (nvs2 && readFromPart("nvs2", value))
 	{
-		err = nvs_open("nvs2", NVS_READONLY, &nvs_handle);
-		if (err == ESP_OK)
-		{
-			size_t len = 0;
-			err = nvs_get_str(nvs_handle, name.c_str(), nullptr, &len);
-			if (err == ESP_OK)
-			{
-				value.resize(len - 1);
-				err = nvs_get_str(nvs_handle, name.c_str(), value.data(), &len);
-			}
-			nvs_close(nvs_handle);
-			if (err == ESP_OK)
-			{
-				if (copy)
-					saveString(name, value, NVS_MAIN);
-				return NVS_BACKUP;
-			}
-		}
+		if (copy)
+			saveString(name, value, NVS_MAIN);
+		return NVS_BACKUP;
 	}
 
 	return NVS_NONE;
@@ -326,48 +360,41 @@ uint16_t CNvsSystem::restoreBlob(const std::string &name, std::vector<uint8_t> &
 	if (probeOnly)
 		return NVS_NONE;
 
-	nvs_handle_t nvs_handle;
-	esp_err_t err;
+	auto readFromPart = [&name](const char *part, std::vector<uint8_t> &out) -> bool {
+		nvs_handle_t nvs_handle;
+		esp_err_t err = openPartitionHandle(part, NVS_READONLY, &nvs_handle);
+		if (err != ESP_OK)
+			return false;
 
-	// Reading from main storage
-	err = nvs_open("nvs", NVS_READONLY, &nvs_handle);
-	if (err == ESP_OK)
-	{
 		size_t len = 0;
 		err = nvs_get_blob(nvs_handle, name.c_str(), nullptr, &len);
-		if (err == ESP_OK)
+		std::vector<uint8_t> buf;
+		if (err == ESP_OK && len > 0)
 		{
-			data.resize(len);
-			err = nvs_get_blob(nvs_handle, name.c_str(), data.data(), &len);
+			buf.resize(len);
+			err = nvs_get_blob(nvs_handle, name.c_str(), buf.data(), &len);
+			if (err == ESP_OK)
+				buf.resize(len);
 		}
 		nvs_close(nvs_handle);
 		if (err == ESP_OK)
 		{
-			return NVS_MAIN;
+			out = std::move(buf);
+			return true;
 		}
-	}
+		return false;
+	};
+
+	// Reading from main storage
+	if (readFromPart("nvs", data))
+		return NVS_MAIN;
 
 	// Reading from backup storage
-	if (nvs2)
+	if (nvs2 && readFromPart("nvs2", data))
 	{
-		err = nvs_open("nvs2", NVS_READONLY, &nvs_handle);
-		if (err == ESP_OK)
-		{
-			size_t len = 0;
-			err = nvs_get_blob(nvs_handle, name.c_str(), nullptr, &len);
-			if (err == ESP_OK)
-			{
-				data.resize(len);
-				err = nvs_get_blob(nvs_handle, name.c_str(), data.data(), &len);
-			}
-			nvs_close(nvs_handle);
-			if (err == ESP_OK)
-			{
-				if (copy)
-					saveBlob(name, data.data(), data.size(), NVS_MAIN);
-				return NVS_BACKUP;
-			}
-		}
+		if (copy)
+			saveBlob(name, data.data(), data.size(), NVS_MAIN);
+		return NVS_BACKUP;
 	}
 
 	return NVS_NONE;
@@ -394,7 +421,7 @@ template <typename T>
 bool CNvsSystem::writeValueToNamespace(const char *ns, const std::string &key, T value)
 {
 	nvs_handle_t nvs_handle;
-	esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs_handle);
+	esp_err_t err = openPartitionHandle(ns, NVS_READWRITE, &nvs_handle);
 	if (err != ESP_OK)
 	{
 		ESP_LOGE(TAG, "Failed to open NVS namespace %s: %s", ns, esp_err_to_name(err));
@@ -519,7 +546,7 @@ template <typename T>
 esp_err_t readNvsValueFromNamespace(const char *ns, const std::string &name, T &value)
 {
 	nvs_handle_t nvs_handle;
-	esp_err_t err = nvs_open(ns, NVS_READONLY, &nvs_handle);
+	esp_err_t err = openPartitionHandle(ns, NVS_READONLY, &nvs_handle);
 	if (err != ESP_OK)
 		return err;
 
@@ -562,25 +589,103 @@ template <typename T>
 void handleTypedNvsCommand(const json &nvsCmd, json &answer, const std::string &name, uint16_t mode)
 {
 	T val{};
-	bool hasTypedValue = false;
 	if (nvsCmd.contains("value"))
 	{
 		const auto &v = nvsCmd["value"];
 		if constexpr (std::is_same_v<T, std::string>)
-			hasTypedValue = v.is_string();
+		{
+			if (!v.is_string())
+			{
+				answer["nvs"]["error"] = "invalid value";
+				return;
+			}
+			val = v.template get<std::string>();
+		}
 		else if constexpr (std::is_floating_point_v<T>)
-			hasTypedValue = v.is_number();
+		{
+			if (!v.is_number())
+			{
+				answer["nvs"]["error"] = "invalid value";
+				return;
+			}
+			const double d = v.template get<double>();
+			if (!std::isfinite(d) ||
+			    d < -static_cast<double>(std::numeric_limits<T>::max()) ||
+			    d > static_cast<double>(std::numeric_limits<T>::max()))
+			{
+				answer["nvs"]["error"] = "value out of range";
+				return;
+			}
+			val = static_cast<T>(d);
+		}
 		else if constexpr (std::is_unsigned_v<T>)
-			hasTypedValue = v.is_number_unsigned();
+		{
+			uint64_t u = 0;
+			if (v.is_number_unsigned())
+			{
+				u = v.template get<uint64_t>();
+			}
+			else if (v.is_number_integer())
+			{
+				const int64_t s = v.template get<int64_t>();
+				if (s < 0)
+				{
+					answer["nvs"]["error"] = "value out of range";
+					return;
+				}
+				u = static_cast<uint64_t>(s);
+			}
+			else
+			{
+				answer["nvs"]["error"] = "invalid value";
+				return;
+			}
+			if (u > static_cast<uint64_t>(std::numeric_limits<T>::max()))
+			{
+				answer["nvs"]["error"] = "value out of range";
+				return;
+			}
+			val = static_cast<T>(u);
+		}
 		else
-			hasTypedValue = v.is_number_integer();
-	}
+		{
+			int64_t s = 0;
+			if (v.is_number_unsigned())
+			{
+				const uint64_t u = v.template get<uint64_t>();
+				if (u > static_cast<uint64_t>(std::numeric_limits<T>::max()))
+				{
+					answer["nvs"]["error"] = "value out of range";
+					return;
+				}
+				s = static_cast<int64_t>(u);
+			}
+			else if (v.is_number_integer())
+			{
+				s = v.template get<int64_t>();
+			}
+			else
+			{
+				answer["nvs"]["error"] = "invalid value";
+				return;
+			}
+			if (s < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+			    s > static_cast<int64_t>(std::numeric_limits<T>::max()))
+			{
+				answer["nvs"]["error"] = "value out of range";
+				return;
+			}
+			val = static_cast<T>(s);
+		}
 
-	if (hasTypedValue)
-	{
-		val = nvsCmd["value"].template get<T>();
-		if (CNvsSystem::save(name, val, mode) != NVS_NONE)
+		const uint16_t saved = CNvsSystem::save(name, val, mode);
+		if (saved != NVS_NONE)
+		{
 			answer["nvs"]["value"] = val;
+			/// Фактически записанная область: NVS_MAIN, NVS_BACKUP или NVS_BOTH.
+			/// Отличается от запрошенного mode, если nvs2 нет или она залочена.
+			answer["nvs"]["mode"] = saved;
+		}
 		else
 			answer["nvs"]["error"] = "save";
 	}
@@ -683,13 +788,19 @@ void CNvsSystem::activateTrial()
 
 bool CNvsSystem::initImpl(bool allowErase, bool trial)
 {
+	(void)trial;
 	esp_err_t err = nvs_flash_init();
 
 	// A trial either prepares the existing data without mutations or rolls back.
 	if (allowErase && (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND))
 	{
 		ESP_LOGW(TAG, "nvs_flash_erase (%d)", err);
-		ESP_ERROR_CHECK(nvs_flash_erase());
+		err = nvs_flash_erase();
+		if (err != ESP_OK)
+		{
+			ESP_LOGE(TAG, "nvs_flash_erase failed (%d)", err);
+			return false;
+		}
 		err = nvs_flash_init();
 	}
 
@@ -700,17 +811,24 @@ bool CNvsSystem::initImpl(bool allowErase, bool trial)
 		if (allowErase && (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND))
 		{
 			ESP_LOGW(TAG, "nvs_flash_erase (%d)", err);
-			ESP_ERROR_CHECK(nvs_flash_erase_partition("nvs2"));
+			err = nvs_flash_erase_partition("nvs2");
+			if (err != ESP_OK)
+			{
+				ESP_LOGE(TAG, "nvs_flash_erase_partition(nvs2) failed (%d)", err);
+				nvs2 = false;
+				nvs2_lock = true;
+				return false;
+			}
 			err = nvs_flash_init_partition("nvs2");
 			nvs2 = (err == ESP_OK);
-			nvs2_lock = false;
+			nvs2_lock = !nvs2;
 		}
 		else if (err == ESP_OK)
 		{
 			nvs2 = true;
 			uint8_t lock = 0;
-			uint16_t res = restoreValue("lock", lock, false, trial); // Don't copy, just read
-			nvs2_lock = ((res != NVS_NONE) && (lock > 0));
+			const esp_err_t lockErr = readNvsValueFromNamespace("nvs2", "lock", lock);
+			nvs2_lock = ((lockErr == ESP_OK) && (lock > 0));
 		}
 		else
 		{
@@ -733,7 +851,10 @@ bool CNvsSystem::initImpl(bool allowErase, bool trial)
  */
 void CNvsSystem::free()
 {
+	nvs_flash_deinit_partition("nvs2");
 	nvs_flash_deinit();
+	nvs2 = false;
+	nvs2_lock = false;
 }
 
 /**
@@ -760,8 +881,10 @@ void CNvsSystem::command(json &cmd, json &answer)
 		if (cmd["nvs"].contains("clear"))
 		{
 			esp_err_t err = nvs_flash_deinit();
-			err |= nvs_flash_erase();
-			err |= nvs_flash_init();
+			if (err == ESP_OK)
+				err = nvs_flash_erase();
+			if (err == ESP_OK)
+				err = nvs_flash_init();
 			answer["nvs"] = (err == ESP_OK ? 0 : 1);
 		}
 		// Device restart command
@@ -801,8 +924,13 @@ void CNvsSystem::command(json &cmd, json &answer)
 
 				// Determine variable type (default u16)
 				std::string tp = "u16";
-				if (cmd["nvs"].contains("type") && cmd["nvs"]["type"].is_string())
+				if (cmd["nvs"].contains("type"))
 				{
+					if (!cmd["nvs"]["type"].is_string())
+					{
+						answer["nvs"]["error"] = "invalid type";
+						return;
+					}
 					tp = cmd["nvs"]["type"].template get<std::string>();
 				}
 				else if (cmd["nvs"].contains("value"))
@@ -836,12 +964,18 @@ void CNvsSystem::command(json &cmd, json &answer)
 					handleTypedNvsCommand<uint8_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "i8")
 					handleTypedNvsCommand<int8_t>(cmd["nvs"], answer, name, mode);
+				else if (tp == "u16")
+					handleTypedNvsCommand<uint16_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "i16")
 					handleTypedNvsCommand<int16_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "i32")
 					handleTypedNvsCommand<int32_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "u32")
 					handleTypedNvsCommand<uint32_t>(cmd["nvs"], answer, name, mode);
+				else if (tp == "i64")
+					handleTypedNvsCommand<int64_t>(cmd["nvs"], answer, name, mode);
+				else if (tp == "u64")
+					handleTypedNvsCommand<uint64_t>(cmd["nvs"], answer, name, mode);
 				else if (tp == "float")
 					handleTypedNvsCommand<float>(cmd["nvs"], answer, name, mode);
 				else if (tp == "double")
@@ -850,40 +984,31 @@ void CNvsSystem::command(json &cmd, json &answer)
 					handleTypedNvsCommand<std::string>(cmd["nvs"], answer, name, mode);
 				else if (tp == "binary")
 				{
-					if (cmd["nvs"].contains("value") && cmd["nvs"]["value"].is_string())
+					if (cmd["nvs"].contains("value"))
 					{
+						if (!cmd["nvs"]["value"].is_string())
+						{
+							answer["nvs"]["error"] = "invalid value";
+							return;
+						}
 						std::string hexString = cmd["nvs"]["value"].template get<std::string>();
 						if ((hexString.length() & 1) != 0)
 						{
 							answer["nvs"]["error"] = "Odd hex string length";
 							return;
 						}
-						std::vector<uint8_t> data(hexString.length() / 2);
-
-						// Convert HEX string to binary data
-						for (size_t i = 0; i < hexString.length(); i += 2)
+						std::vector<uint8_t> data;
+						if (!decodeHexStrict(hexString, data))
 						{
-							std::string byteStr = hexString.substr(i, 2);
-							try
-							{
-								// Convert the two-character hex string to an integer with base 16
-								uint8_t byteValue = static_cast<uint8_t>(std::stoi(byteStr, nullptr, 16));
-								data[i >> 1] = byteValue;
-							}
-							catch (const std::invalid_argument &e)
-							{
-								answer["nvs"]["error"] = "Invalid hex character in string: " + byteStr;
-								return;
-							}
-							catch (const std::out_of_range &e)
-							{
-								answer["nvs"]["error"] = "Hex value out of range for uint8_t: " + byteStr;
-								return;
-							}
+							answer["nvs"]["error"] = "Invalid hex character in string";
+							return;
 						}
-						if (save(name, data, mode) != NVS_NONE)
+						const uint16_t saved = save(name, data, mode);
+						if (saved != NVS_NONE)
 						{
 							answer["nvs"]["value"] = hexString;
+							/// Фактически записанная область: NVS_MAIN, NVS_BACKUP или NVS_BOTH.
+							answer["nvs"]["mode"] = saved;
 						}
 						else
 						{
@@ -896,12 +1021,13 @@ void CNvsSystem::command(json &cmd, json &answer)
 						if (restore(name, data, true) != NVS_NONE)
 						{
 							// Convert binary data to HEX string
-							char tmp[4];
+							static constexpr char kHex[] = "0123456789abcdef";
 							std::string hexString;
+							hexString.reserve(data.size() * 2);
 							for (const auto& byte : data)
 							{
-								std::sprintf(tmp, "%02x", byte);
-								hexString += tmp;
+								hexString.push_back(kHex[byte >> 4]);
+								hexString.push_back(kHex[byte & 0x0F]);
 							}
 
 							answer["nvs"]["value"] = hexString;
@@ -912,10 +1038,9 @@ void CNvsSystem::command(json &cmd, json &answer)
 						}
 					}
 				}
-				// Work with uint16_t variable type (default)
 				else
 				{
-					handleTypedNvsCommand<uint16_t>(cmd["nvs"], answer, name, mode);
+					answer["nvs"]["error"] = "unknown type";
 				}
 			}
 
@@ -925,7 +1050,14 @@ void CNvsSystem::command(json &cmd, json &answer)
 				uint8_t lock = 1;
 				uint16_t res = save("lock", lock, NVS_BACKUP);
 				answer["nvs"]["lock"] = res;
-				nvs2_lock = true;
+				if (res == NVS_BACKUP)
+				{
+					nvs2_lock = true;
+				}
+				else
+				{
+					answer["nvs"]["error"] = "lock";
+				}
 			}
 		}
 	}

@@ -57,11 +57,14 @@ const uint16_t CCRC16::CRCTable[256] =
  * Uses CRC-16 polynomial and initial value 0xFFFF.
  */
 #ifdef CONFIG_CRC_IN_RAM
-bool IRAM_ATTR CCRC16::Check(uint8_t *data, uint16_t size)
+bool IRAM_ATTR CCRC16::Check(const uint8_t *data, uint16_t size)
 #else
-bool CCRC16::Check(uint8_t *data, uint16_t size)
+bool CCRC16::Check(const uint8_t *data, uint16_t size)
 #endif
 {
+	if (data == nullptr && size > 0)
+		return false;
+
 	uint16_t crc = 0xffff; // Initial CRC-16 value
 
 	// Calculate CRC for all data bytes
@@ -86,11 +89,14 @@ bool CCRC16::Check(uint8_t *data, uint16_t size)
  * Function initializes CRC with initial value and calculates checksum for data.
  */
 #ifdef CONFIG_CRC_IN_RAM
-void IRAM_ATTR CCRC16::Create(uint8_t *data, uint16_t size, uint16_t *crc)
+void IRAM_ATTR CCRC16::Create(const uint8_t *data, uint16_t size, uint16_t *crc)
 #else
-void CCRC16::Create(uint8_t *data, uint16_t size, uint16_t *crc)
+void CCRC16::Create(const uint8_t *data, uint16_t size, uint16_t *crc)
 #endif
 {
+	if (crc == nullptr || (data == nullptr && size > 0))
+		return;
+
 	*crc = CCRC16::Init(); // Initialize CRC with initial value
 	Add(data, size, crc);  // Add data to CRC
 }
@@ -104,17 +110,22 @@ void CCRC16::Create(uint8_t *data, uint16_t size, uint16_t *crc)
  * Function allows step-by-step CRC calculation for large data volumes or streams.
  */
 #ifdef CONFIG_CRC_IN_RAM
-void IRAM_ATTR CCRC16::Add(uint8_t *data, uint16_t size, uint16_t *crc)
+void IRAM_ATTR CCRC16::Add(const uint8_t *data, uint16_t size, uint16_t *crc)
 #else
-void CCRC16::Add(uint8_t *data, uint16_t size, uint16_t *crc)
+void CCRC16::Add(const uint8_t *data, uint16_t size, uint16_t *crc)
 #endif
 {
+	if (crc == nullptr || (data == nullptr && size > 0))
+		return;
+
+	uint16_t c = *crc;
 	// Calculate CRC for all data bytes and add to existing value
 	for (uint16_t i = 0; i < size; i++)
 	{
 		// Use table for fast CRC calculation
 		// Low byte of CRC XOR with current data byte is used as index in table
 		// High byte of CRC shifts right and XOR with table
-		*crc = (uint16_t)((*crc >> 8) ^ CRCTable[(data[i]) ^ ((*crc) & 0x00FF)]);
+		c = (uint16_t)((c >> 8) ^ CRCTable[(data[i]) ^ (c & 0x00FF)]);
 	}
+	*crc = c;
 }

@@ -1,6 +1,7 @@
 #include "CBufferSystem.h"
 #include "COTASystem.h"
-#include "CSpiffsSystem.h"
+#include "CLittlefsSystem.h"
+#include "esp_heap_caps.h"
 
 #include <array>
 #include <cassert>
@@ -195,7 +196,10 @@ public:
         assert(init(3));
         mPart = 2;
         mLastPart = 1;
-        mParts = new uint8_t[2]{1, 1};
+        mParts = static_cast<uint8_t *>(heap_caps_calloc(2, 1, MALLOC_CAP_DEFAULT));
+        assert(mParts != nullptr);
+        mParts[0] = 1;
+        mParts[1] = 1;
         mRead = true;
         const uint8_t contents[]{0xE9, 0x0D, 0x0A};
         std::memcpy(mBuffer, contents, sizeof(contents));
@@ -258,19 +262,31 @@ void testTrial(std::string_view scenario)
     if (scenario == "trial-no-timer")
         timerStartResult = ESP_FAIL;
     bool pending = false;
-    assert(COTASystem::init(pending) == timerStartResult && pending && timerCallback != nullptr);
-    assert(trialCalls == "cs");
+    assert(COTASystem::init(pending) == timerStartResult && pending);
+    if (scenario == "trial-no-timer")
+    {
+        assert(timerCallback == nullptr && trialCalls == "csd");
+    }
+    else
+    {
+        assert(timerCallback != nullptr && trialCalls == "cs");
+    }
+
+    // OTA commands and buffer updates must be blocked during an unconfirmed trial.
+    expectError(ota({{"mode", "begin"}}), "OTA unavailable during firmware trial");
+    const uint8_t dummy = 0xE9;
+    expectError(COTASystem::update(&dummy, 1), "OTA unavailable during firmware trial");
 
     if (scenario == "trial-timeout")
     {
         timerCallback(nullptr);
         assert(COTASystem::confirmFirmware(true) == ESP_ERR_INVALID_STATE);
-        assert(trialCalls == "csr"); // Rollback failed without reboot; validation stays closed.
+        assert(trialCalls == "csrd" && timerCallback == nullptr); // Rollback failed without reboot; timer released, validation stays closed.
     }
     else if (scenario == "trial-no-timer")
     {
         assert(COTASystem::confirmFirmware(false) == ESP_FAIL);
-        assert(trialCalls == "cstdr");
+        assert(trialCalls == "csdr");
     }
     else if (scenario == "trial-confirm-error" || scenario == "trial-lost-selection")
     {
@@ -358,7 +374,7 @@ esp_err_t esp_timer_delete(esp_timer_handle_t timer)
     timerCallback = nullptr;
     return ESP_OK;
 }
-bool CSpiffsSystem::writeBuffer(const char *, uint8_t *, uint32_t) { return false; }
+bool CLittlefsSystem::writeBuffer(const char *, uint8_t *, uint32_t, bool) { return false; }
 
 const esp_partition_t *esp_ota_get_next_update_partition(const esp_partition_t *)
 {

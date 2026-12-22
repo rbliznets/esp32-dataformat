@@ -26,6 +26,9 @@
 */
 class COTASystem
 {
+private:
+  static void abortLocked();
+
 protected:
   static std::list<onWriteEvent *> mWriteQueue; ///< Queue of callback functions for OTA process notification
   static void writeEvent(bool lock);         ///< Call all callback functions from queue

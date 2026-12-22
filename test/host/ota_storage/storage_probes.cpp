@@ -93,9 +93,17 @@ esp_err_t nvs_flash_init()
 }
 esp_err_t nvs_flash_init_partition(const char *) { ++nvsCalls; return backupInit; }
 esp_err_t nvs_flash_deinit() { return ESP_OK; }
+esp_err_t nvs_flash_deinit_partition(const char *) { return ESP_OK; }
 esp_err_t nvs_flash_erase() { ++nvsErase; mainInit = ESP_OK; return ESP_OK; }
 esp_err_t nvs_flash_erase_partition(const char *) { ++nvsErase; backupInit = ESP_OK; return ESP_OK; }
 esp_err_t nvs_open(const char *, int, nvs_handle_t *handle) { ++opens; *handle = 1; return ESP_OK; }
+esp_err_t nvs_open_from_partition(const char *part, const char *ns, nvs_open_mode_t, nvs_handle_t *handle)
+{
+    assert(part != nullptr && ns != nullptr && std::strcmp(part, ns) == 0);
+    ++opens;
+    *handle = 1;
+    return ESP_OK;
+}
 esp_err_t esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t *cfg)
 {
     assert(!mounted);

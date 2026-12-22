@@ -87,7 +87,7 @@ public:
      * \note Automatically notifies handlers about start/end of operation
      * \warning Doesn't guarantee atomicity on power failures
      */
-    static bool writeBuffer(const char *fileName, uint8_t *data, uint32_t size);
+    static bool writeBuffer(const char *fileName, uint8_t *data, uint32_t size, bool overwrite = false);
 
     /// Process JSON commands for SPIFFS operations.
     /*!

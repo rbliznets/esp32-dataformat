@@ -13,12 +13,18 @@
 #include "CStorageTrial.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <ctime>
 #include <dirent.h>
 #include <string.h>
 #include <stdexcept>
+#include <limits>
 #include <map>
+#include <mutex>
+#include <set>
 #include <sys/stat.h>
 #include "esp_task_wdt.h"
 #include <filesystem>
@@ -31,9 +37,190 @@ static const char *TAG = "spiffs"; ///< Tag for logging
 
 namespace
 {
-enum class MountMode { Runtime, ProbeUnmounted, ProbeMounted, TrialMounted };
-MountMode mountMode = MountMode::Runtime;
+enum class MountMode { Unmounted, Runtime, ProbeUnmounted, ProbeMounted, TrialMounted };
+MountMode mountMode = MountMode::Unmounted;
 esp_partition_t probePartition; // The LittleFS driver retains this descriptor until unmount.
+std::mutex mWriteQueueMutex;
+
+int hexNibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+bool decodeHexStrict(const std::string &hexString, std::vector<uint8_t> &out)
+{
+    if ((hexString.length() & 1) != 0)
+        return false;
+    std::vector<uint8_t> tmp(hexString.length() / 2);
+    for (size_t i = 0; i < tmp.size(); ++i)
+    {
+        const int hi = hexNibble(hexString[2 * i]);
+        const int lo = hexNibble(hexString[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        tmp[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    out = std::move(tmp);
+    return true;
+}
+
+bool isValidRelativePath(const std::string &path, bool allowEmpty = false)
+{
+    if (path.find('\0') != std::string::npos)
+        return false;
+    if (path.empty())
+        return allowEmpty;
+    if (path.front() == '/' || path.back() == '/')
+        return false;
+    if (path == "$")
+        return false;
+
+    size_t pos = 0;
+    while (pos < path.size())
+    {
+        const size_t slash = path.find('/', pos);
+        const size_t segLen = (slash == std::string::npos) ? (path.size() - pos) : (slash - pos);
+        if (segLen == 0)
+            return false;
+        const std::string_view seg(path.data() + pos, segLen);
+        if (seg == "." || seg == "..")
+            return false;
+        if (slash == std::string::npos)
+            break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+#if (CONFIG_LITTLEFS_USE_MTIME == 1)
+bool toLocalTm(time_t t, struct tm &out)
+{
+#if defined(_WIN32)
+    return localtime_s(&out, &t) == 0;
+#else
+    return localtime_r(&t, &out) != nullptr;
+#endif
+}
+#endif
+
+bool processDirectoryImpl(const std::string &rootPath, bool log, bool isRecovery)
+{
+    bool allOk = true;
+    std::vector<std::string> dirs{rootPath};
+    std::vector<std::pair<std::string, std::string>> deleteList; // (basePath, markerPath)
+    std::vector<std::pair<std::string, std::string>> renameList; // (stagePath, basePath)
+    std::vector<std::string> recoveryList;
+
+    while (!dirs.empty())
+    {
+        std::string currentDir = std::move(dirs.back());
+        dirs.pop_back();
+
+        DIR *dp = opendir(currentDir.c_str());
+        if (dp == nullptr)
+        {
+            allOk = false;
+            continue;
+        }
+
+        std::vector<std::string> names;
+        struct dirent *entry;
+        while ((entry = readdir(dp)) != nullptr)
+        {
+            std::string name = entry->d_name;
+            if (name.empty() || name == "." || name == "..")
+                continue;
+            names.push_back(std::move(name));
+        }
+        closedir(dp);
+
+        for (const auto &name : names)
+        {
+            const std::string fullPath = currentDir + "/" + name;
+            struct stat st;
+            if (stat(fullPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+            {
+                dirs.push_back(fullPath);
+                continue;
+            }
+
+            const size_t len = name.length();
+            if (len < 2)
+                continue;
+
+            const char lastChar = name[len - 1];
+            const std::string baseNamePath = currentDir + "/" + name.substr(0, len - 1);
+
+            if (isRecovery)
+            {
+                if (lastChar == '$' || lastChar == '!')
+                    recoveryList.push_back(fullPath);
+            }
+            else
+            {
+                if (lastChar == '!')
+                    deleteList.emplace_back(baseNamePath, fullPath);
+                else if (lastChar == '$')
+                    renameList.emplace_back(fullPath, baseNamePath);
+            }
+        }
+    }
+
+    if (isRecovery)
+    {
+        for (const auto &fullPath : recoveryList)
+        {
+            if (log)
+                ESP_LOGW(TAG, "Recovery: remove %s", fullPath.c_str());
+            if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
+            {
+                ESP_LOGE(TAG, "Recovery: failed to remove %s", fullPath.c_str());
+                allOk = false;
+            }
+            vTaskDelay(1);
+        }
+        return allOk;
+    }
+
+    // Phase 1: process delete markers ('!')
+    for (const auto &[basePath, markerPath] : deleteList)
+    {
+        if (log)
+            ESP_LOGI(TAG, "Finalizing !: remove %s and %s", basePath.c_str(), markerPath.c_str());
+        if (std::remove(basePath.c_str()) != 0 && errno != ENOENT)
+        {
+            ESP_LOGE(TAG, "Failed to remove %s", basePath.c_str());
+            allOk = false;
+        }
+        if (std::remove(markerPath.c_str()) != 0 && errno != ENOENT)
+        {
+            ESP_LOGE(TAG, "Failed to remove %s", markerPath.c_str());
+            allOk = false;
+        }
+        vTaskDelay(1);
+    }
+
+    // Phase 2: process staged files ('$') using atomic rename without pre-removing target
+    for (const auto &[stagePath, basePath] : renameList)
+    {
+        if (log)
+            ESP_LOGI(TAG, "Finalizing $: rename %s to %s", stagePath.c_str(), basePath.c_str());
+        if (std::rename(stagePath.c_str(), basePath.c_str()) != 0)
+        {
+            ESP_LOGE(TAG, "Failed to rename %s to %s", stagePath.c_str(), basePath.c_str());
+            allOk = false;
+        }
+        vTaskDelay(1);
+    }
+
+    return allOk;
+}
 
 // Подписка вызывающей задачи на task watchdog на время операции с флешем.
 // littlefs с CONFIG_LITTLEFS_WDT_RESET вызывает esp_task_wdt_reset() на каждом чтении/записи/стирании;
@@ -147,6 +334,8 @@ bool unmountLittlefs()
     }
     if (mountMode == MountMode::ProbeMounted || mountMode == MountMode::TrialMounted)
         mountMode = MountMode::ProbeUnmounted;
+    else
+        mountMode = MountMode::Unmounted;
     return true;
 }
 } // namespace
@@ -171,7 +360,12 @@ void CLittlefsSystem::writeEvent(bool lock)
     if (mountMode != MountMode::Runtime)
         return;
 
-    for (auto const &event : mWriteQueue)
+    std::vector<onWriteEvent *> snapshot;
+    {
+        std::lock_guard<std::mutex> guard(mWriteQueueMutex);
+        snapshot.assign(mWriteQueue.begin(), mWriteQueue.end());
+    }
+    for (auto const &event : snapshot)
     {
         event(lock);
     }
@@ -189,6 +383,10 @@ void CLittlefsSystem::writeEvent(bool lock)
  */
 void CLittlefsSystem::addWriteEvent(onWriteEvent *event)
 {
+    if (event == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> guard(mWriteQueueMutex);
     // Check for handler presence in list before adding
     for (auto &e : mWriteQueue)
     {
@@ -212,6 +410,7 @@ void CLittlefsSystem::addWriteEvent(onWriteEvent *event)
  */
 void CLittlefsSystem::removeWriteEvent(onWriteEvent *event)
 {
+    std::lock_guard<std::mutex> guard(mWriteQueueMutex);
     // Remove all occurrences of handler from list
     std::erase_if(mWriteQueue, [event](const auto &item)
                   { return item == event; });
@@ -285,14 +484,18 @@ void CLittlefsSystem::activateTrial()
 
 bool CLittlefsSystem::init(bool check, bool allowFormat)
 {
+    (void)check;
     [[maybe_unused]] const CWdtScope wdt; // монтирование, format и esp_littlefs_info кормят watchdog (см. CWdtScope)
     // After mark VALID, switch from the diagnostic mount to ordinary runtime.
     if (mountMode == MountMode::ProbeMounted && !unmountLittlefs())
         return false;
-    mountMode = MountMode::Runtime;
 
     if (!mountLittlefs(false, allowFormat))
+    {
+        mountMode = MountMode::Unmounted;
         return false;
+    }
+    mountMode = MountMode::Runtime;
 
     // Additional transaction completion check
     (void)endTransaction(true);
@@ -316,11 +519,17 @@ bool CLittlefsSystem::init(bool check, bool allowFormat)
         ESP_LOGE(TAG, "Failed to get LittleFS partition information (%s). Formatting...", esp_err_to_name(ret));
         // init() уже держит CWdtScope: стирание раздела тоже кормит watchdog.
         ret = esp_littlefs_format(nullptr);
-        return (ret == ESP_OK);
+        if (ret != ESP_OK)
+        {
+            unmountLittlefs();
+            return false;
+        }
+        mFreeMem = 0;
+        return true;
     }
     else
     {
-        mFreeMem = total - used;
+        mFreeMem = (used <= total) ? static_cast<uint32_t>(total - used) : 0;
         // Log partition size
         ESP_LOGI(TAG, "Partition size: total: %d, used: %d", total, used);
     }
@@ -339,104 +548,64 @@ bool CLittlefsSystem::init(bool check, bool allowFormat)
  */
 void CLittlefsSystem::free()
 {
-    if (mountMode != MountMode::ProbeUnmounted && unmountLittlefs())
+    if (mountMode != MountMode::Unmounted && mountMode != MountMode::ProbeUnmounted && unmountLittlefs())
         mFreeMem = 0;
 }
 
-// Вспомогательная функция для рекурсивного обхода
+// Итеративный обход директорий для завершения/отката транзакции
 void CLittlefsSystem::processDirectory(const std::string &path, bool log, bool isRecovery)
 {
-    DIR *dp = opendir(path.c_str());
-    if (dp == nullptr)
-        return;
-
-    struct dirent *entry;
-    while ((entry = readdir(dp)))
-    {
-        std::string name = entry->d_name;
-        if (name == "." || name == "..")
-            continue;
-
-        std::string fullPath = path + "/" + name;
-
-        // Проверяем, является ли объект директорией
-        struct stat st;
-        if (stat(fullPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
-        {
-            // Рекурсивный вход в папку
-            processDirectory(fullPath, log, isRecovery);
-            continue;
-        }
-
-        // Логика обработки файлов (ваша исходная логика)
-        size_t len = name.length();
-        if (len < 2)
-            continue;
-
-        char lastChar = name[len - 1];
-        std::string baseNamePath = path + "/" + name.substr(0, len - 1);
-
-        if (isRecovery)
-        {
-            // Режим восстановления: просто удаляем временные файлы $ и !
-            if (lastChar == '$' || lastChar == '!')
-            {
-                if (log)
-                    ESP_LOGW(TAG, "Recovery: remove %s", fullPath.c_str());
-                std::remove(fullPath.c_str());
-            }
-        }
-        else
-        {
-            // Активная транзакция
-            if (lastChar == '!')
-            {
-                if (log)
-                    ESP_LOGI(TAG, "Finalizing !: remove %s and %s", baseNamePath.c_str(), fullPath.c_str());
-                std::remove(baseNamePath.c_str());
-                std::remove(fullPath.c_str());
-            }
-            else if (lastChar == '$')
-            {
-                if (log)
-                    ESP_LOGI(TAG, "Finalizing $: rename %s to %s", fullPath.c_str(), baseNamePath.c_str());
-                std::remove(baseNamePath.c_str()); // Удаляем старый оригинал
-                std::rename(fullPath.c_str(), baseNamePath.c_str());
-            }
-        }
-        vTaskDelay(1);
-    }
-    closedir(dp);
+    (void)processDirectoryImpl(path, log, isRecovery);
 }
 
-// Рекурсивное удаление директории со всем содержимым
+// Итеративное удаление директории со всем содержимым
 void CLittlefsSystem::removeDir(const std::string &path)
 {
-    DIR *dp = opendir(path.c_str());
-    if (dp == nullptr)
-        return;
+    std::vector<std::string> toVisit{path};
+    std::vector<std::string> dirsToRemove;
 
-    struct dirent *entry;
-    while ((entry = readdir(dp)))
+    while (!toVisit.empty())
     {
-        std::string name = entry->d_name;
-        if (name == "." || name == "..")
+        std::string currentDir = std::move(toVisit.back());
+        toVisit.pop_back();
+        dirsToRemove.push_back(currentDir);
+
+        DIR *dp = opendir(currentDir.c_str());
+        if (dp == nullptr)
             continue;
 
-        std::string fullPath = path + "/" + name;
-        struct stat st;
-        if (stat(fullPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+        std::vector<std::string> names;
+        struct dirent *entry;
+        while ((entry = readdir(dp)) != nullptr)
         {
-            removeDir(fullPath);
+            std::string name = entry->d_name;
+            if (name.empty() || name == "." || name == "..")
+                continue;
+            names.push_back(std::move(name));
         }
-        else
+        closedir(dp);
+
+        for (const auto &name : names)
         {
-            std::remove(fullPath.c_str());
+            const std::string fullPath = currentDir + "/" + name;
+            struct stat st;
+            if (stat(fullPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+            {
+                toVisit.push_back(fullPath);
+            }
+            else
+            {
+                std::remove(fullPath.c_str());
+                vTaskDelay(1);
+            }
         }
+    }
+
+    for (auto it = dirsToRemove.rbegin(); it != dirsToRemove.rend(); ++it)
+    {
+        rmdir(it->c_str());
         vTaskDelay(1);
     }
-    closedir(dp);
-    rmdir(path.c_str());
 }
 
 bool CLittlefsSystem::endTransaction(bool log)
@@ -452,7 +621,7 @@ bool CLittlefsSystem::endTransaction(bool log)
     if (f == nullptr)
     {
         // Режим восстановления (маркера нет, чистим мусор)
-        processDirectory(root, log, true);
+        (void)processDirectoryImpl(root, log, true);
         res = true;
     }
     else
@@ -460,16 +629,18 @@ bool CLittlefsSystem::endTransaction(bool log)
         // Активная транзакция
         std::fclose(f);
 
-        // 1 проход: обрабатываем удаление (!)
-        // 2 проход: обрабатываем переименование ($)
-        // В рекурсивном исполнении проще сделать один проход,
-        // так как LittleFS атомарно переименовывает файлы.
-        processDirectory(root, log, false);
-
-        if (log)
-            ESP_LOGI(TAG, "Transaction complete, removing marker");
-        std::remove(marker);
-        res = true;
+        // Двухфазная обработка: сначала '!', затем '$'
+        if (processDirectoryImpl(root, log, false))
+        {
+            if (log)
+                ESP_LOGI(TAG, "Transaction complete, removing marker");
+            res = (std::remove(marker) == 0 || errno == ENOENT);
+        }
+        else
+        {
+            ESP_LOGE(TAG, "Transaction incomplete, keeping marker %s", marker);
+            res = false;
+        }
     }
 
     return res;
@@ -491,16 +662,17 @@ bool CLittlefsSystem::endTransaction(bool log)
  * \note File opens in "a" mode for appending
  * \warning Doesn't guarantee atomicity on power failures
  */
-bool CLittlefsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t size)
+bool CLittlefsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t size, bool overwrite)
 {
     if (mountMode != MountMode::Runtime)
+        return false;
+    if (fileName == nullptr || (data == nullptr && size > 0))
         return false;
 
     // Notify handlers about start of operation
     writeEvent(true);
 
-    // Open file for appending
-    FILE *f = std::fopen(fileName, "a");
+    FILE *f = std::fopen(fileName, overwrite ? "wb" : "ab");
     if (f == nullptr)
     {
         // Notify handlers about end of operation
@@ -511,20 +683,15 @@ bool CLittlefsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t 
     else
     {
         // Write data to file
-        if (std::fwrite(data, 1, size, f) != size)
+        const bool writeOk = (size == 0) || (std::fwrite(data, 1, size, f) == size);
+        const bool closeOk = (std::fclose(f) == 0);
+        writeEvent(false);
+        if (!writeOk || !closeOk)
         {
-            std::fclose(f);
-            writeEvent(false);
-            ESP_LOGE(TAG, "Failed to write to file %s(%ld)", fileName, size);
+            ESP_LOGE(TAG, "Failed to write to file %s(%lu)", fileName, static_cast<unsigned long>(size));
             return false;
         }
-        else
-        {
-            std::fclose(f);
-            // Notify handlers about end of operation
-            writeEvent(false);
-            return true;
-        }
+        return true;
     }
 }
 
@@ -539,62 +706,54 @@ bool CLittlefsSystem::writeBuffer(const char *fileName, uint8_t *data, uint32_t 
  */
 uint16_t CLittlefsSystem::clearDir(const char *dirName)
 {
-    if (mountMode != MountMode::Runtime)
+    if (mountMode != MountMode::Runtime || dirName == nullptr)
         return 0;
 
     uint16_t res = 0;     // Counter for successfully cleared files
     struct dirent *entry; // Pointer to directory entry
-    DIR *dp;              // Pointer to directory descriptor
-
-    // writeEvent(true); // Signal start of write operation
-
-    dp = opendir(dirName); // Open directory for reading
+    DIR *dp = opendir(dirName); // Open directory for reading
     if (dp != nullptr)
     {
-        std::list<std::string> transFiles;
-        while ((entry = readdir(dp)))
+        std::vector<std::string> files;
+        std::set<std::string> transFiles;
+
+        while ((entry = readdir(dp)) != nullptr)
         {
             std::string str = entry->d_name;
-            if (str == "." || str == "..")
+            if (str.empty() || str == "." || str == "..")
                 continue;
 
             std::string fullPath = dirName;
             fullPath += "/" + str;
-            // Проверяем, является ли объект директорией
             struct stat st;
             if (stat(fullPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
-            {
                 continue;
-            }
 
-            if ((str.length() > 1) && (str[str.length() - 1] == '$'))
+            if ((str.length() > 1) && (str.back() == '$'))
             {
-                transFiles.push_back(str.substr(0, str.length() - 1));
+                transFiles.insert(str.substr(0, str.length() - 1));
+            }
+            else if (!str.empty() && (str.back() != '!') && (str.back() != '$'))
+            {
+                files.push_back(std::move(str));
             }
         }
         closedir(dp);
-        dp = opendir(dirName);
-        while ((entry = readdir(dp)))
+
+        for (const auto &str : files)
         {
-            std::string str = entry->d_name;
-            auto it = std::find(transFiles.begin(), transFiles.end(), str);
-            if (it != transFiles.end())
+            if (transFiles.find(str) != transFiles.end())
                 continue;
 
-            // Check that file name is longer than 1 character and doesn't end with '!' or '$'
-            if ((str.length() > 1) && (str[str.length() - 1] != '!') && (str[str.length() - 1] != '$'))
+            std::string fname = dirName;
+            fname += "/" + str + "!";
+            FILE *f = std::fopen(fname.c_str(), "w");
+            if (f != nullptr)
             {
-                std::string fname = dirName;
-                fname += "/" + str + "!";
-                FILE *f = std::fopen(fname.c_str(), "w"); // Open file in write mode (truncates file to 0 bytes)
-                if (f != nullptr)
-                {
-                    std::fclose(f); // Close file
-                    res++;          // Increment cleared file counter
-                }
+                if (std::fclose(f) == 0)
+                    res++;
             }
         }
-        closedir(dp); // Close directory after reading
     }
 
     getFreeSize();
@@ -625,6 +784,11 @@ void CLittlefsSystem::command(json &cmd, json &answer)
     if (cmd.contains("spiffs") && cmd["spiffs"].is_object())
     {
         answer["spiffs"] = json::object();
+        if (mountMode == MountMode::Unmounted || mountMode == MountMode::ProbeUnmounted)
+        {
+            answer["spiffs"]["error"] = "LittleFS is not mounted";
+            return;
+        }
         if (mountMode != MountMode::Runtime)
         {
             const auto &request = cmd["spiffs"];
@@ -642,18 +806,35 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         if (cmd["spiffs"].contains("ls") && cmd["spiffs"]["ls"].is_string())
         {
             std::string fname = cmd["spiffs"]["ls"].template get<std::string>();
+            if (!isValidRelativePath(fname, true))
+            {
+                answer["spiffs"]["error"] = "Invalid path";
+                return;
+            }
             std::string fname2 = "/spiffs";
             answer["spiffs"]["root"] = fname;
-            int offset = 0;
-            int count = -1;
+            uint64_t offset = 0;
+            bool hasCount = false;
+            uint64_t count = 0;
             // Get pagination parameters
-            if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
+            if (cmd["spiffs"].contains("offset"))
             {
-                offset = cmd["spiffs"]["offset"].template get<int>();
+                if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid offset";
+                    return;
+                }
+                offset = cmd["spiffs"]["offset"].template get<uint64_t>();
             }
-            if (cmd["spiffs"].contains("count") && cmd["spiffs"]["count"].is_number_unsigned())
+            if (cmd["spiffs"].contains("count"))
             {
-                count = cmd["spiffs"]["count"].template get<int>();
+                if (!cmd["spiffs"]["count"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid count";
+                    return;
+                }
+                hasCount = true;
+                count = cmd["spiffs"]["count"].template get<uint64_t>();
             }
             if(offset != 0)
             {
@@ -681,41 +862,53 @@ void CLittlefsSystem::command(json &cmd, json &answer)
             {
                 fname2 += "/";
                 answer["spiffs"]["files"] = json::array();
+                uint64_t remainingOffset = offset;
+                uint64_t remainingCount = count;
 
                 // Scan directory contents
-                while ((entry = readdir(dp)))
+                while ((entry = readdir(dp)) != nullptr)
                 {
+                    if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0)
+                        continue;
                     char *result;
                     if ((result = std::strchr(entry->d_name, '/')) == nullptr)
                     {
-                        offset--;
-                        if (offset < 0)
+                        if (remainingOffset > 0)
                         {
-                            if (count != 0)
+                            --remainingOffset;
+                        }
+                        else if (!hasCount || remainingCount > 0)
+                        {
+                            if (hasCount)
+                                --remainingCount;
+                            struct stat buf;
+                            int res = stat((fname2 + entry->d_name).c_str(), &buf);
+                            int32_t sz = -1;
+                            if (res == 0)
                             {
-                                count--;
-                                struct stat buf;
-                                int res = stat((fname2 + entry->d_name).c_str(), &buf);
-                                int32_t sz = -1;
-                                if (res == 0)
-                                {
-                                    sz = buf.st_size;
-                                }
-                                json fl;
-                                fl["name"] = entry->d_name;
-#if (CONFIG_DATAFORMAT_LS_HIDE_DIR_SIZE == 1)
-                                if (!(res == 0 && S_ISDIR(buf.st_mode)))
-#endif
-                                {
-                                    fl["size"] = sz;
-                                }
-#if (CONFIG_LITTLEFS_USE_MTIME == 1)
-                                char tmp[32];
-                                strftime(tmp, 32, "%Y.%m.%d %H:%M:%S", localtime(&buf.st_mtime));
-                                fl["modify"] = tmp;
-#endif
-                                answer["spiffs"]["files"].push_back(fl);
+                                sz = static_cast<int32_t>(buf.st_size);
                             }
+                            json fl;
+                            fl["name"] = entry->d_name;
+#if (CONFIG_DATAFORMAT_LS_HIDE_DIR_SIZE == 1)
+                            if (!(res == 0 && S_ISDIR(buf.st_mode)))
+#endif
+                            {
+                                fl["size"] = sz;
+                            }
+#if (CONFIG_LITTLEFS_USE_MTIME == 1)
+                            if (res == 0)
+                            {
+                                struct tm tmBuf;
+                                char tmp[32];
+                                if (toLocalTm(buf.st_mtime, tmBuf) &&
+                                    std::strftime(tmp, sizeof(tmp), "%Y.%m.%d %H:%M:%S", &tmBuf) > 0)
+                                {
+                                    fl["modify"] = tmp;
+                                }
+                            }
+#endif
+                            answer["spiffs"]["files"].push_back(fl);
                         }
                     }
                     else
@@ -738,19 +931,22 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                 // Add information about subdirectories
                 for (const auto &[key, value] : dirs)
                 {
-                    offset--;
-                    if (offset < 0)
+                    if (remainingOffset > 0)
                     {
-                        if (count != 0)
-                        {
-                            count--;
-                            json fl;
-                            fl["name"] = key;
-                            fl["count"] = value;
-                            answer["spiffs"]["files"].push_back(fl);
-                        }
-                        else
-                            break;
+                        --remainingOffset;
+                    }
+                    else if (!hasCount || remainingCount > 0)
+                    {
+                        if (hasCount)
+                            --remainingCount;
+                        json fl;
+                        fl["name"] = key;
+                        fl["count"] = value;
+                        answer["spiffs"]["files"].push_back(fl);
+                    }
+                    else
+                    {
+                        break;
                     }
                 }
             }
@@ -759,10 +955,47 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("rd") && cmd["spiffs"]["rd"].is_string())
         {
             std::string fname = cmd["spiffs"]["rd"].template get<std::string>();
-            std::string str = "/spiffs/" + fname;
-            FILE *f = std::fopen(str.c_str(), "r");
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
+            uint64_t offset = 0;
+            if (cmd["spiffs"].contains("offset"))
+            {
+                if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid offset";
+                    return;
+                }
+                offset = cmd["spiffs"]["offset"].template get<uint64_t>();
+            }
+            if (offset > static_cast<uint64_t>(LONG_MAX))
+            {
+                answer["spiffs"]["error"] = "Offset out of range";
+                return;
+            }
+            size_t size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE / 2;
+            if (cmd["spiffs"].contains("size"))
+            {
+                if (!cmd["spiffs"]["size"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid size";
+                    return;
+                }
+                const uint64_t reqSize = cmd["spiffs"]["size"].template get<uint64_t>();
+                if (reqSize > static_cast<uint64_t>(CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE))
+                {
+                    answer["spiffs"]["error"] = "Size exceeds limit";
+                    return;
+                }
+                size = static_cast<size_t>(reqSize);
+            }
 
-            if (f == nullptr)
+            std::string str = "/spiffs/" + fname;
+            std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(str.c_str(), "rb"), &std::fclose);
+
+            if (!f)
             {
                 ESP_LOGW(TAG, "Failed to open file %s", fname.c_str());
                 answer["spiffs"]["error"] = "Failed to open file " + fname;
@@ -770,38 +1003,29 @@ void CLittlefsSystem::command(json &cmd, json &answer)
             else
             {
                 answer["spiffs"]["fr"] = fname;
-                int offset = 0;
-                // Get read parameters
-                if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
-                {
-                    offset = cmd["spiffs"]["offset"].template get<int>();
-                }
                 if (offset != 0)
                 {
                     answer["spiffs"]["offset"] = offset;
                 }
-                int size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE / 2;
-                if (cmd["spiffs"].contains("size") && cmd["spiffs"]["size"].is_number_unsigned())
+                if (std::fseek(f.get(), static_cast<long>(offset), SEEK_SET) != 0)
                 {
-                    size = cmd["spiffs"]["size"].template get<int>();
+                    answer["spiffs"]["error"] = "Failed to seek file " + fname;
+                    return;
                 }
 
-                uint8_t *data = new uint8_t[size];
-                str = "";
-
-                // Read data from specified offset
-                std::fseek(f, offset, SEEK_SET);
-                size = std::fread(data, 1, size, f);
-                std::fclose(f);
+                std::vector<uint8_t> data(size);
+                const size_t nread = (size > 0) ? std::fread(data.data(), 1, size, f.get()) : 0;
+                f.reset();
 
                 // Convert binary data to HEX string
-                char tmp[4];
-                for (size_t i = 0; i < size; i++)
+                static constexpr char kHex[] = "0123456789abcdef";
+                str.clear();
+                str.reserve(nread * 2);
+                for (size_t i = 0; i < nread; i++)
                 {
-                    std::sprintf(tmp, "%02x", data[i]);
-                    str += tmp;
+                    str.push_back(kHex[data[i] >> 4]);
+                    str.push_back(kHex[data[i] & 0x0F]);
                 }
-                delete[] data;
                 answer["spiffs"]["data"] = str;
             }
         }
@@ -809,6 +1033,11 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("rm") && cmd["spiffs"]["rm"].is_string())
         {
             std::string fname = cmd["spiffs"]["rm"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
             writeEvent(true);
 
@@ -838,18 +1067,27 @@ void CLittlefsSystem::command(json &cmd, json &answer)
 
             if (fname == "end")
             {
-                writeEvent(true);
+                std::vector<std::string> clearDirs;
                 if (cmd["spiffs"].contains("clear") && cmd["spiffs"]["clear"].is_array())
                 {
                     for (auto &[key, val] : cmd["spiffs"]["clear"].items())
                     {
                         if (val.is_string())
                         {
-                            std::string str = "/spiffs/";
-                            str += val.template get<std::string>();
-                            clearDir(str.c_str());
+                            std::string dir = val.template get<std::string>();
+                            if (!isValidRelativePath(dir, false))
+                            {
+                                answer["spiffs"]["error"] = "Invalid directory path";
+                                return;
+                            }
+                            clearDirs.push_back("/spiffs/" + dir);
                         }
                     }
+                }
+                writeEvent(true);
+                for (const auto &dirPath : clearDirs)
+                {
+                    clearDir(dirPath.c_str());
                 }
                 FILE *f = std::fopen("/spiffs/$", "w");
                 if (f == nullptr)
@@ -862,10 +1100,22 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                 }
                 else
                 {
-                    std::fclose(f);
-                    endTransaction();
-                    writeEvent(false);
-                    answer["spiffs"]["trans"] = "end";
+                    if (std::fclose(f) != 0)
+                    {
+                        writeEvent(false);
+                        ESP_LOGE(TAG, "Failed to flush transaction marker");
+                        answer["spiffs"]["error"] = "Failed to create transaction marker";
+                    }
+                    else if (!endTransaction())
+                    {
+                        writeEvent(false);
+                        answer["spiffs"]["error"] = "Failed to complete transaction";
+                    }
+                    else
+                    {
+                        writeEvent(false);
+                        answer["spiffs"]["trans"] = "end";
+                    }
                 }
             }
             else if (fname == "cancel")
@@ -886,42 +1136,28 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         {
             std::string fname = cmd["spiffs"]["old"].template get<std::string>();
             std::string fname2 = cmd["spiffs"]["new"].template get<std::string>();
+            if (!isValidRelativePath(fname, false) || !isValidRelativePath(fname2, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
             std::string str2 = "/spiffs/" + fname2;
             writeEvent(true);
 
             if (std::filesystem::exists(str.c_str()))
             {
-                if (std::filesystem::exists(str2.c_str()))
+                if (std::rename(str.c_str(), str2.c_str()) != 0)
                 {
-                    std::remove(str2.c_str());
-                    if (std::rename(str.c_str(), str2.c_str()) != 0)
-                    {
-                        writeEvent(false);
-                        ESP_LOGW(TAG, "Failed to rename file %s to %s", fname.c_str(), fname2.c_str());
-                        answer["spiffs"]["error"] = "Failed to rename file " + fname + " to " + fname2;
-                    }
-                    else
-                    {
-                        writeEvent(false);
-                        answer["spiffs"]["fold"] = fname;
-                        answer["spiffs"]["fnew"] = fname2;
-                    }
+                    writeEvent(false);
+                    ESP_LOGW(TAG, "Failed to rename file %s to %s", fname.c_str(), fname2.c_str());
+                    answer["spiffs"]["error"] = "Failed to rename file " + fname + " to " + fname2;
                 }
                 else
                 {
-                    if (std::rename(str.c_str(), str2.c_str()) != 0)
-                    {
-                        writeEvent(false);
-                        ESP_LOGW(TAG, "Failed to rename file %s to %s", fname.c_str(), fname2.c_str());
-                        answer["spiffs"]["error"] = "Failed to rename file " + fname + " to " + fname2;
-                    }
-                    else
-                    {
-                        writeEvent(false);
-                        answer["spiffs"]["fold"] = fname;
-                        answer["spiffs"]["fnew"] = fname2;
-                    }
+                    writeEvent(false);
+                    answer["spiffs"]["fold"] = fname;
+                    answer["spiffs"]["fnew"] = fname2;
                 }
             }
             else if (std::filesystem::exists(str2.c_str()))
@@ -940,40 +1176,45 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("wr") && cmd["spiffs"]["wr"].is_string())
         {
             std::string fname = cmd["spiffs"]["wr"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string str = "/spiffs/" + fname;
             if (cmd["spiffs"].contains("data") && cmd["spiffs"]["data"].is_string())
             {
+                uint64_t offset = 0;
+                if (cmd["spiffs"].contains("offset"))
+                {
+                    if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                    {
+                        answer["spiffs"]["error"] = "Invalid offset";
+                        return;
+                    }
+                    offset = cmd["spiffs"]["offset"].template get<uint64_t>();
+                }
+                if (offset > static_cast<uint64_t>(LONG_MAX) ||
+                    offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
+                {
+                    answer["spiffs"]["error"] = "Offset out of range";
+                    return;
+                }
+
                 std::string hexString = cmd["spiffs"]["data"].template get<std::string>();
                 if ((hexString.length() & 1) != 0)
                 {
                     answer["spiffs"]["error"] = "Odd hex string length";
                     return;
                 }
-                std::vector<uint8_t> data(hexString.length() / 2);
-
-                // Convert HEX string to binary data
-                for (size_t i = 0; i < hexString.length(); i += 2)
+                std::vector<uint8_t> data;
+                if (!decodeHexStrict(hexString, data))
                 {
-                    std::string byteStr = hexString.substr(i, 2);
-                    try
-                    {
-                        // Convert the two-character hex string to an integer with base 16
-                        uint8_t byteValue = static_cast<uint8_t>(std::stoi(byteStr, nullptr, 16));
-                        data[i >> 1] = byteValue;
-                    }
-                    catch (const std::invalid_argument &e)
-                    {
-                        answer["spiffs"]["error"] = "Invalid hex character in string: " + byteStr;
-                        return;
-                    }
-                    catch (const std::out_of_range &e)
-                    {
-                        answer["spiffs"]["error"] = "Hex value out of range for uint8_t: " + byteStr;
-                        return;
-                    }
+                    answer["spiffs"]["error"] = "Invalid hex character in string";
+                    return;
                 }
                 writeEvent(true);
-                FILE *f = std::fopen(str.c_str(), "a");
+                FILE *f = std::fopen(str.c_str(), "ab");
 
                 if (f == nullptr)
                 {
@@ -983,20 +1224,28 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                 }
                 else
                 {
-                    int offset = 0;
-                    long fsize = std::ftell(f);
-                    // Get write parameters
-                    if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
+                    long fsize = (std::fseek(f, 0, SEEK_END) == 0) ? std::ftell(f) : -1;
+                    if (fsize < 0)
                     {
-                        offset = cmd["spiffs"]["offset"].template get<int>();
+                        std::fclose(f);
+                        writeEvent(false);
+                        ESP_LOGW(TAG, "Failed to get size of file %s", fname.c_str());
+                        answer["spiffs"]["error"] = "Failed to get size of file " + fname;
+                        return;
                     }
 
                     // Truncate file if necessary
-                    if (offset < fsize)
+                    if (offset < static_cast<uint64_t>(fsize))
                     {
                         std::fclose(f);
-                        truncate(str.c_str(), offset);
-                        f = std::fopen(str.c_str(), "a");
+                        if (truncate(str.c_str(), static_cast<off_t>(offset)) != 0)
+                        {
+                            writeEvent(false);
+                            ESP_LOGW(TAG, "Failed to truncate file %s", fname.c_str());
+                            answer["spiffs"]["error"] = "Failed to truncate file " + fname;
+                            return;
+                        }
+                        f = std::fopen(str.c_str(), "ab");
                         if (f == nullptr)
                         {
                             writeEvent(false);
@@ -1004,20 +1253,23 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                             answer["spiffs"]["error"] = "Failed to open file " + fname;
                             return;
                         }
-                        fsize = offset;
+                        fsize = static_cast<long>(offset);
                         answer["spiffs"]["rewrite"] = true;
                     }
 
                     // Check offset correctness
-                    if (offset != fsize)
+                    if (offset != static_cast<uint64_t>(fsize))
                     {
-                        ESP_LOGW(TAG, "Wrong offset of file %s(%d)", fname.c_str(), offset);
+                        ESP_LOGW(TAG, "Wrong offset of file %s(%llu)", fname.c_str(), static_cast<unsigned long long>(offset));
                         answer["spiffs"]["error"] = "Wrong offset of file " + fname + "(" + std::to_string(fsize) + ")";
+                        std::fclose(f);
                     }
                     else
                     {
                         // Write data to file
-                        if (std::fwrite(data.data(), 1, data.size(), f) != data.size())
+                        const bool writeOk = data.empty() || (std::fwrite(data.data(), 1, data.size(), f) == data.size());
+                        const bool closeOk = (std::fclose(f) == 0);
+                        if (!writeOk || !closeOk)
                         {
                             ESP_LOGW(TAG, "Failed to write to file %s(%d)", fname.c_str(), data.size());
                             answer["spiffs"]["error"] = "Failed to write to file " + fname;
@@ -1032,7 +1284,6 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                             answer["spiffs"]["size"] = data.size();
                         }
                     }
-                    std::fclose(f);
                     writeEvent(false);
                 }
             }
@@ -1045,6 +1296,11 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("ct") && cmd["spiffs"]["ct"].is_string() && cmd["spiffs"].contains("text") && cmd["spiffs"]["text"].is_string())
         {
             std::string fname = cmd["spiffs"]["ct"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string fname2 = cmd["spiffs"]["text"].template get<std::string>();
             std::string str = "/spiffs/" + fname;
             writeEvent(true);
@@ -1059,7 +1315,10 @@ void CLittlefsSystem::command(json &cmd, json &answer)
             else
             {
                 // Write text to file
-                if (std::fwrite(fname2.c_str(), 1, fname2.length(), f) != fname2.length())
+                const bool writeOk = fname2.empty() || (std::fwrite(fname2.c_str(), 1, fname2.length(), f) == fname2.length());
+                const long pos = writeOk ? std::ftell(f) : -1;
+                const bool closeOk = (std::fclose(f) == 0);
+                if (!writeOk || !closeOk || pos < 0)
                 {
                     ESP_LOGW(TAG, "Failed to write to file %s(%d)", fname.c_str(), fname2.length());
                     answer["spiffs"]["error"] = "Failed to write to file " + fname;
@@ -1067,9 +1326,8 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                 else
                 {
                     answer["spiffs"]["tc"] = fname;
-                    answer["spiffs"]["size"] = std::to_string(std::ftell(f));
+                    answer["spiffs"]["size"] = std::to_string(pos);
                 }
-                std::fclose(f);
                 writeEvent(false);
             }
         }
@@ -1077,6 +1335,11 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("at") && cmd["spiffs"]["at"].is_string() && cmd["spiffs"].contains("text") && cmd["spiffs"]["text"].is_string())
         {
             std::string fname = cmd["spiffs"]["at"].template get<std::string>();
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
             std::string fname2 = cmd["spiffs"]["text"].template get<std::string>();
             std::string str = "/spiffs/" + fname;
             writeEvent(true);
@@ -1091,7 +1354,10 @@ void CLittlefsSystem::command(json &cmd, json &answer)
             else
             {
                 // Append text to end of file
-                if (std::fwrite(fname2.c_str(), 1, fname2.length(), f) != fname2.length())
+                const bool writeOk = fname2.empty() || (std::fwrite(fname2.c_str(), 1, fname2.length(), f) == fname2.length());
+                const long pos = writeOk ? std::ftell(f) : -1;
+                const bool closeOk = (std::fclose(f) == 0);
+                if (!writeOk || !closeOk || pos < 0)
                 {
                     ESP_LOGW(TAG, "Failed to write to file %s(%d)", fname.c_str(), fname2.length());
                     answer["spiffs"]["error"] = "Failed to write to file " + fname;
@@ -1099,9 +1365,8 @@ void CLittlefsSystem::command(json &cmd, json &answer)
                 else
                 {
                     answer["spiffs"]["ta"] = fname;
-                    answer["spiffs"]["size"] = std::to_string(std::ftell(f));
+                    answer["spiffs"]["size"] = std::to_string(pos);
                 }
-                std::fclose(f);
                 writeEvent(false);
             }
         }
@@ -1109,10 +1374,47 @@ void CLittlefsSystem::command(json &cmd, json &answer)
         else if (cmd["spiffs"].contains("rt") && cmd["spiffs"]["rt"].is_string())
         {
             std::string fname = cmd["spiffs"]["rt"].template get<std::string>();
-            std::string str = "/spiffs/" + fname;
-            FILE *f = std::fopen(str.c_str(), "r");
+            if (!isValidRelativePath(fname, false))
+            {
+                answer["spiffs"]["error"] = "Invalid file path";
+                return;
+            }
+            uint64_t offset = 0;
+            if (cmd["spiffs"].contains("offset"))
+            {
+                if (!cmd["spiffs"]["offset"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid offset";
+                    return;
+                }
+                offset = cmd["spiffs"]["offset"].template get<uint64_t>();
+            }
+            if (offset > static_cast<uint64_t>(LONG_MAX))
+            {
+                answer["spiffs"]["error"] = "Offset out of range";
+                return;
+            }
+            size_t size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE;
+            if (cmd["spiffs"].contains("size"))
+            {
+                if (!cmd["spiffs"]["size"].is_number_unsigned())
+                {
+                    answer["spiffs"]["error"] = "Invalid size";
+                    return;
+                }
+                const uint64_t reqSize = cmd["spiffs"]["size"].template get<uint64_t>();
+                if (reqSize > static_cast<uint64_t>(CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE))
+                {
+                    answer["spiffs"]["error"] = "Size exceeds limit";
+                    return;
+                }
+                size = static_cast<size_t>(reqSize);
+            }
 
-            if (f == nullptr)
+            std::string str = "/spiffs/" + fname;
+            std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(str.c_str(), "rb"), &std::fclose);
+
+            if (!f)
             {
                 ESP_LOGW(TAG, "Failed to open file %s", fname.c_str());
                 answer["spiffs"]["error"] = "Failed to open file " + fname;
@@ -1120,31 +1422,21 @@ void CLittlefsSystem::command(json &cmd, json &answer)
             else
             {
                 answer["spiffs"]["tr"] = fname;
-                int offset = 0;
-                // Get read parameters
-                if (cmd["spiffs"].contains("offset") && cmd["spiffs"]["offset"].is_number_unsigned())
-                {
-                    offset = cmd["spiffs"]["offset"].template get<int>();
-                }
                 if (offset != 0)
                 {
                     answer["spiffs"]["offset"] = offset;
                 }
-                int size = CONFIG_DATAFORMAT_DEFAULT_DATA_SIZE;
-                if (cmd["spiffs"].contains("size") && cmd["spiffs"]["size"].is_number_unsigned())
+                if (std::fseek(f.get(), static_cast<long>(offset), SEEK_SET) != 0)
                 {
-                    size = cmd["spiffs"]["size"].template get<int>();
+                    answer["spiffs"]["error"] = "Failed to seek file " + fname;
+                    return;
                 }
-                uint8_t *data = new uint8_t[size + 1];
-                // Read text from specified offset
-                std::fseek(f, offset, SEEK_SET);
-                size = std::fread(data, 1, size, f);
-                std::fclose(f);
-                data[size] = 0;
-                std::string str((const char *)data);
-                delete[] data;
+                std::string text(size, '\0');
+                const size_t nread = (size > 0) ? std::fread(text.data(), 1, size, f.get()) : 0;
+                f.reset();
+                text.resize(nread);
 
-                answer["spiffs"]["text"] = str;
+                answer["spiffs"]["text"] = text;
             }
         }
         else if (cmd["spiffs"].contains("gc") && cmd["spiffs"]["gc"].is_number_unsigned())
@@ -1162,19 +1454,19 @@ void CLittlefsSystem::command(json &cmd, json &answer)
     }
 }
 
-uint32_t CLittlefsSystem::mFreeMem = 0;
+std::atomic<uint32_t> CLittlefsSystem::mFreeMem{0};
 
 uint32_t CLittlefsSystem::getFreeSize(bool mem)
 {
-    if(!mem)
+    if (!mem && mountMode != MountMode::Unmounted && mountMode != MountMode::ProbeUnmounted)
     {
-            size_t total_bytes;
-            size_t used_bytes;
-            esp_err_t err = esp_littlefs_info(nullptr, &total_bytes, &used_bytes);
-            if (err == ESP_OK)
-            {
-                mFreeMem = total_bytes - used_bytes;
-            }
+        size_t total_bytes = 0;
+        size_t used_bytes = 0;
+        esp_err_t err = esp_littlefs_info(nullptr, &total_bytes, &used_bytes);
+        if (err == ESP_OK)
+        {
+            mFreeMem = (used_bytes <= total_bytes) ? static_cast<uint32_t>(total_bytes - used_bytes) : 0;
+        }
     }
-    return mFreeMem;
+    return mFreeMem.load();
 }

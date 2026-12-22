@@ -23,13 +23,15 @@
 class CJsonReadStream
 {
 protected:
+  static constexpr size_t kMaxQueuedStrings = 64; ///< Maximum queued complete frames
+
   uint8_t *mBuf = nullptr; ///< Buffer for storing incomplete JSON objects between calls
   uint16_t mBufIndex = 0;  ///< Current index (size) of data in buffer
   uint16_t mSize;          ///< Maximum JSON object length (buffer holds mSize + 1 bytes with terminator)
   bool mFree;              ///< Automatic buffer memory deallocation flag
   bool mOverflow = false;  ///< Current JSON object does not fit into the buffer and will be dropped
 
-  uint16_t mCount = 0;             ///< Counter of unmatched opening braces { (bracket balance)
+  uint32_t mCount = 0;             ///< Counter of unmatched opening braces { (bracket balance)
   std::list<std::string> mStrings; ///< Queue of found and complete JSON strings
 
   bool mResync;        ///< Restart on "{number}" found inside incomplete JSON object
@@ -49,6 +51,7 @@ protected:
     \param[in] size Data size in bytes
   */
   void append(const uint8_t *data, int size);
+  void pushFrame(std::string frame);
 
 public:
   /// Constructor for class.
@@ -63,6 +66,10 @@ public:
       and is returned by get() as a one-byte notification in stream order.
   */
   CJsonReadStream(uint16_t max_size, bool auto_free = true, bool resync = false, uint8_t abort_byte = 0);
+  CJsonReadStream(const CJsonReadStream &) = delete;
+  CJsonReadStream &operator=(const CJsonReadStream &) = delete;
+  CJsonReadStream(CJsonReadStream &&) = delete;
+  CJsonReadStream &operator=(CJsonReadStream &&) = delete;
 
   /// Destructor for class.
   /*!

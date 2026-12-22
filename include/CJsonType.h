@@ -11,13 +11,19 @@
 #include "sdkconfig.h"
 // nlohmann::json использует устаревший std::is_trivial; предупреждение стороннего
 // заголовка не относится к коду проекта и заглушается только на время его включения.
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #include <nlohmann/json.hpp>
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
+#endif
 
 #if CONFIG_DATAFORMAT_JSON_INPSRAM
 #include "esp_heap_caps.h"
+#include <cstdint>
+#include <cstdlib>
 #include <new>
 
 /// @brief Allocator, выделяющий память под узлы nlohmann::json в PSRAM (MALLOC_CAP_SPIRAM).
@@ -32,9 +38,23 @@ struct SpiramAllocator
 
     T *allocate(std::size_t n)
     {
+        if (n == 0)
+            return nullptr;
+        if (n > SIZE_MAX / sizeof(T))
+        {
+#if defined(__cpp_exceptions)
+            throw std::bad_alloc();
+#else
+            std::abort();
+#endif
+        }
         if (auto p = static_cast<T *>(heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM)))
             return p;
+#if defined(__cpp_exceptions)
         throw std::bad_alloc();
+#else
+        std::abort();
+#endif
     }
     void deallocate(T *p, std::size_t) noexcept { heap_caps_free(p); }
 };

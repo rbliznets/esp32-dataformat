@@ -12,6 +12,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include <atomic>
 #include <list>
 
 #include "CJsonType.h"
@@ -26,7 +27,7 @@
 class CLittlefsSystem
 {
 private:
-    static uint32_t mFreeMem;
+    static std::atomic<uint32_t> mFreeMem;
 protected:
     /// Queue of LittleFS work event handlers
     /// Used to notify external modules about start/end of write operations
@@ -108,7 +109,7 @@ public:
      * \note Automatically notifies handlers about start/end of operation
      * \warning Doesn't guarantee atomicity on power failures
      */
-    static bool writeBuffer(const char *fileName, uint8_t *data, uint32_t size);
+    static bool writeBuffer(const char *fileName, uint8_t *data, uint32_t size, bool overwrite = false);
 
     /// Process JSON commands for LittleFS operations.
     /*!
