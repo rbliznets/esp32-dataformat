@@ -16,6 +16,7 @@
 #include <list>
 
 #include "CJsonType.h"
+#include "CInflateStream.h"
 #include "CWriteEvent.h"
 
 /// Static class for OTA (Over-The-Air) firmware update operations.
@@ -39,10 +40,15 @@ protected:
     TransferState state = TransferState::Idle;
     esp_ota_handle_t handle = 0;
     const esp_partition_t *partition = nullptr;
-    size_t offset = 0;
+    size_t offset = 0;    ///< Uncompressed bytes written to flash
+    size_t rxOffset = 0;  ///< Compressed bytes received (used when compressed == true)
+    bool compressed = false;
   };
   static Transfer mTransfer;
+  static CInflateStream mInflate;
   static bool append(const uint8_t *data, size_t size, json &result);
+  static bool appendCompressed(const uint8_t *data, size_t size, json &result);
+  static void handleCommand(const json &request, json &result, bool compressed);
 
   static esp_timer_handle_t mConfirmTimer; ///< Watchdog: rolls back if firmware isn't confirmed in time after OTA
   static void onConfirmTimeout(void *arg); ///< Callback: firmware wasn't confirmed in time - roll back and reboot

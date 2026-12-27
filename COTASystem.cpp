@@ -267,6 +267,7 @@ void COTASystem::abortLocked()
         return; // No live handle; keep the selected image protected until reboot.
     if (mTransfer.state == TransferState::Writing)
         esp_ota_abort(mTransfer.handle);
+    mInflate.reset();
     mTransfer = {};
 }
 
@@ -281,6 +282,7 @@ void COTASystem::abort()
 }
 
 COTASystem::Transfer COTASystem::mTransfer{};
+CInflateStream COTASystem::mInflate{};
 
 bool COTASystem::append(const uint8_t *data, size_t size, json &result)
 {
@@ -335,9 +337,33 @@ bool COTASystem::append(const uint8_t *data, size_t size, json &result)
     return true;
 }
 
+bool COTASystem::appendCompressed(const uint8_t *data, size_t size, json &result)
+{
+    bool writeFailed = false;
+    const bool ok = mInflate.feed(data, size, [&](const uint8_t *out, size_t outSize) -> bool
+    {
+        if (!append(out, outSize, result))
+        {
+            writeFailed = true;
+            return false;
+        }
+        return true;
+    });
+    if (!ok)
+    {
+        if (!writeFailed)
+            result["error"] = mInflate.error();
+        abortLocked();
+        return false;
+    }
+    mTransfer.rxOffset += size;
+    return true;
+}
+
 bool COTASystem::finish(json &result)
 {
     const auto transfer = mTransfer;
+    mInflate.reset();
     auto err = esp_ota_end(transfer.handle);
     mTransfer = {}; // esp_ota_end consumes the handle even if validation fails.
     if (err != ESP_OK)
@@ -357,7 +383,17 @@ bool COTASystem::finish(json &result)
 
     mTransfer.state = TransferState::Staged;
     mTransfer.offset = transfer.offset;
-    result["offset"] = mTransfer.offset;
+    mTransfer.rxOffset = transfer.rxOffset;
+    mTransfer.compressed = transfer.compressed;
+    if (transfer.compressed)
+    {
+        result["offset"] = mTransfer.rxOffset;
+        result["written"] = mTransfer.offset;
+    }
+    else
+    {
+        result["offset"] = mTransfer.offset;
+    }
     result["mode"] = "end";
     return true;
 }
@@ -376,11 +412,20 @@ static int hexNibble(char c)
 /** @brief Process standalone begin/end and optional data in OTA JSON commands. */
 void COTASystem::command(json &cmd, json &answer)
 {
-    if (!cmd.contains("ota"))
-        return;
+    if (cmd.contains("ota"))
+    {
+        auto &result = answer["ota"] = json::object();
+        handleCommand(cmd["ota"], result, false);
+    }
+    if (cmd.contains("ota_zip"))
+    {
+        auto &result = answer["ota_zip"] = json::object();
+        handleCommand(cmd["ota_zip"], result, true);
+    }
+}
 
-    const auto &request = cmd["ota"];
-    auto &result = answer["ota"] = json::object();
+void COTASystem::handleCommand(const json &request, json &result, bool compressed)
+{
     if (isTrialBlockingOta())
     {
         result["error"] = "OTA unavailable during firmware trial";
@@ -400,7 +445,7 @@ void COTASystem::command(json &cmd, json &answer)
     const auto position = request.find("offset");
     const bool hasOffset = position != request.end();
     if ((mode != request.end() && !begin && !end) || (!begin && !end && !hasData) ||
-        (hasData && !hex->is_string()) || (hasOffset && !hasData))
+        (hasData && !hex->is_string() && !hex->is_binary()) || (hasOffset && !hasData))
     {
         result["error"] = "wrong format";
         return;
@@ -416,43 +461,66 @@ void COTASystem::command(json &cmd, json &answer)
     std::vector<uint8_t> data;
     if (hasData)
     {
-        const auto &str = hex->get_ref<const std::string &>();
-        if (str.empty() || str.size() % 2 != 0)
+        if (hex->is_binary())
         {
-            result["error"] = "invalid hex data";
-            return;
-        }
-        data.resize(str.size() / 2);
-        for (size_t i = 0; i < data.size(); ++i)
-        {
-            const int high = hexNibble(str[2 * i]);
-            const int low = hexNibble(str[2 * i + 1]);
-            if (high < 0 || low < 0)
+            const auto &bin = hex->get_binary();
+            if (bin.empty())
             {
                 result["error"] = "invalid hex data";
                 return;
             }
-            data[i] = static_cast<uint8_t>((high << 4) | low);
+            data.assign(bin.begin(), bin.end());
+        }
+        else
+        {
+            const auto &str = hex->get_ref<const std::string &>();
+            if (str.empty() || str.size() % 2 != 0)
+            {
+                result["error"] = "invalid hex data";
+                return;
+            }
+            data.resize(str.size() / 2);
+            for (size_t i = 0; i < data.size(); ++i)
+            {
+                const int high = hexNibble(str[2 * i]);
+                const int low = hexNibble(str[2 * i + 1]);
+                if (high < 0 || low < 0)
+                {
+                    result["error"] = "invalid hex data";
+                    return;
+                }
+                data[i] = static_cast<uint8_t>((high << 4) | low);
+            }
         }
     }
 
     std::lock_guard<std::mutex> guard(mTransferMutex);
     if (mTransfer.state == TransferState::Staged)
     {
-        result["offset"] = mTransfer.offset;
-        if (end && !hasData)
+        if (mTransfer.compressed)
+        {
+            result["offset"] = mTransfer.rxOffset;
+            result["written"] = mTransfer.offset;
+        }
+        else
+        {
+            result["offset"] = mTransfer.offset;
+        }
+        if (end && !hasData && (mTransfer.compressed == compressed))
             result["mode"] = "end"; // A caller can recover a lost final acknowledgement.
         else
             result["error"] = "firmware already staged";
         return;
     }
     if (!begin && (mTransfer.state == TransferState::Idle ||
-                   (end && !hasData && mTransfer.state == TransferState::Ready)))
+                   (mTransfer.compressed != compressed) ||
+                   (end && !hasData && mTransfer.state == TransferState::Ready &&
+                    (!compressed || mTransfer.rxOffset == 0))))
     {
         result["error"] = "not started";
         return;
     }
-    const size_t expectedOffset = begin ? 0 : mTransfer.offset;
+    const size_t expectedOffset = begin ? 0 : (compressed ? mTransfer.rxOffset : mTransfer.offset);
     if (hasOffset && position->get<uint64_t>() != expectedOffset)
     {
         result["error"] = "offset mismatch";
@@ -472,7 +540,13 @@ void COTASystem::command(json &cmd, json &answer)
         {
             abortLocked();
         }
+        if (compressed && !mInflate.begin(CInflateStream::EFormat::Auto))
+        {
+            result["error"] = mInflate.error();
+            return;
+        }
         mTransfer.state = TransferState::Ready;
+        mTransfer.compressed = compressed;
         result["mode"] = "begin";
         return;
     }
@@ -481,17 +555,68 @@ void COTASystem::command(json &cmd, json &answer)
     if (begin)
     {
         abortLocked();
+        if (compressed && !mInflate.begin(CInflateStream::EFormat::Auto))
+        {
+            result["error"] = mInflate.error();
+            writeEvent(false);
+            return;
+        }
         mTransfer.state = TransferState::Ready;
+        mTransfer.compressed = compressed;
     }
-    if (!hasData || append(data.data(), data.size(), result))
+    const bool appendOk = !hasData || (compressed
+                                           ? appendCompressed(data.data(), data.size(), result)
+                                           : append(data.data(), data.size(), result));
+    if (appendOk)
     {
         if (end)
-            finish(result);
+        {
+            if (compressed)
+            {
+                bool writeFailed = false;
+                const bool done = mInflate.finish([&](const uint8_t *out, size_t outSize) -> bool
+                {
+                    if (!append(out, outSize, result))
+                    {
+                        writeFailed = true;
+                        return false;
+                    }
+                    return true;
+                });
+                if (!done)
+                {
+                    if (!writeFailed)
+                        result["error"] = mInflate.error();
+                    abortLocked();
+                }
+                else if (mTransfer.state != TransferState::Writing)
+                {
+                    result["error"] = "empty compressed image";
+                    abortLocked();
+                }
+                else
+                {
+                    finish(result);
+                }
+            }
+            else
+            {
+                finish(result);
+            }
+        }
         else
         {
             if (begin)
                 result["mode"] = "begin";
-            result["offset"] = mTransfer.offset;
+            if (compressed)
+            {
+                result["offset"] = mTransfer.rxOffset;
+                result["written"] = mTransfer.offset;
+            }
+            else
+            {
+                result["offset"] = mTransfer.offset;
+            }
         }
     }
     writeEvent(false);
@@ -513,7 +638,46 @@ json COTASystem::update(const uint8_t *data, uint32_t size)
     writeEvent(true);
     abortLocked();
     mTransfer.state = TransferState::Ready;
-    if (!append(data, size, result))
+    const bool compressed = (size >= 2) && CInflateStream::isCompressedHeader(data[0], data[1]);
+    mTransfer.compressed = compressed;
+    bool ok = false;
+    if (compressed)
+    {
+        if (!mInflate.begin(CInflateStream::EFormat::Auto))
+        {
+            result["error"] = mInflate.error();
+        }
+        else if (appendCompressed(data, size, result))
+        {
+            bool writeFailed = false;
+            if (!mInflate.finish([&](const uint8_t *out, size_t outSize) -> bool
+            {
+                if (!append(out, outSize, result))
+                {
+                    writeFailed = true;
+                    return false;
+                }
+                return true;
+            }))
+            {
+                if (!writeFailed)
+                    result["error"] = mInflate.error();
+            }
+            else if (mTransfer.state != TransferState::Writing)
+            {
+                result["error"] = "empty compressed image";
+            }
+            else
+            {
+                ok = true;
+            }
+        }
+    }
+    else
+    {
+        ok = append(data, size, result);
+    }
+    if (!ok)
         abortLocked(); // A failed buffer update never leaves a stream armed.
     else if (finish(result))
         result = {{"ok", "firmware was saved"}};

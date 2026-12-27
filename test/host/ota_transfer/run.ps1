@@ -34,7 +34,7 @@ $initialize = if ($VcVars64) { "call `"$VcVars64`"`r`nif errorlevel 1 exit /b %e
 $batch = @"
 @echo off
 $initialize
-cl.exe /nologo /std:c++20 /utf-8 /EHsc /W4 /Od /I"$PSScriptRoot/stubs" /I"$PSScriptRoot/../stubs" /I"$component/include" /I"$JsonInclude" "$component/COTASystem.cpp" "$component/CBufferSystem.cpp" "$PSScriptRoot/ota_transfer_tests.cpp" /Fe:ota_transfer_tests.exe
+cl.exe /nologo /std:c++20 /utf-8 /EHsc /W4 /Od /I"$PSScriptRoot/stubs" /I"$PSScriptRoot/../stubs" /I"$component/include" /I"$JsonInclude" "$component/CInflateStream.cpp" "$component/COTASystem.cpp" "$component/CBufferSystem.cpp" "$PSScriptRoot/ota_transfer_tests.cpp" /Fe:ota_transfer_tests.exe
 exit /b %errorlevel%
 "@
 [System.IO.File]::WriteAllText($compileCommand, $batch.Replace("`r`n", "`n").Replace("`n", "`r`n"), [System.Text.Encoding]::ASCII)
@@ -43,7 +43,8 @@ try {
     & $env:ComSpec /d /c "`"$compileCommand`""
     if ($LASTEXITCODE -ne 0) { throw "OTA transfer test compilation failed ($LASTEXITCODE)." }
     foreach ($scenario in @('stream', 'combined-end', 'buffer', 'file-buffer', 'trial-confirm', 'trial-timeout',
-                            'trial-no-timer', 'trial-confirm-error', 'trial-lost-selection', 'ota-state-not-found')) {
+                            'trial-no-timer', 'trial-confirm-error', 'trial-lost-selection', 'ota-state-not-found',
+                            'zip-zlib', 'zip-gzip', 'zip-errors', 'zip-buffer')) {
         & '.\ota_transfer_tests.exe' $scenario
         if ($LASTEXITCODE -ne 0) { throw "OTA transfer scenario $scenario failed ($LASTEXITCODE)." }
     }
