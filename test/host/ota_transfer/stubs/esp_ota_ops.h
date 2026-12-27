@@ -4,6 +4,7 @@
 
 using esp_ota_handle_t = uint32_t;
 constexpr size_t OTA_WITH_SEQUENTIAL_WRITES = static_cast<size_t>(-2);
+constexpr esp_err_t ESP_ERR_OTA_ALREADY_IN_PROGRESS = 0x1500 + 0x07;
 enum esp_ota_img_states_t
 {
     ESP_OTA_IMG_NEW, ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_VALID,

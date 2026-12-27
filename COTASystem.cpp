@@ -273,6 +273,10 @@ void COTASystem::abortLocked()
 void COTASystem::abort()
 {
     std::lock_guard<std::mutex> guard(mTransferMutex);
+    // A local "ota" session that never received "end" holds an SDK handle for the
+    // passive slot; release it before another transport (HTTPS OTA) takes the slot.
+    if (mTransfer.state == TransferState::Writing || mTransfer.state == TransferState::Ready)
+        ESP_LOGW(TAG, "Discarding unfinished firmware transfer (%u bytes)", static_cast<unsigned>(mTransfer.offset));
     abortLocked();
 }
 
@@ -300,6 +304,10 @@ bool COTASystem::append(const uint8_t *data, size_t size, json &result)
         const auto err = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &handle);
         if (err != ESP_OK)
         {
+#ifdef ESP_ERR_OTA_ALREADY_IN_PROGRESS
+            if (err == ESP_ERR_OTA_ALREADY_IN_PROGRESS)
+                ESP_LOGE(TAG, "Another OTA operation keeps %s busy (unfinished transfer)", partition->label);
+#endif
             ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
             abortLocked(); // Still Ready; there is no valid SDK handle to abort.
             result["error"] = "esp_ota_begin failed";
