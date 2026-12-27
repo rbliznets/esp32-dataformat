@@ -20,11 +20,12 @@ protected:
     /**
      * @brief Convert hex string fields to binary data in JSON object
      * @param item JSON object to process
+     * @param extended Convert extended binary fields (hex arrays in "data", plus mac/uuid/esp/mark/personal/key)
      * @param depth Current recursion depth
      *
      * Converts string values with the configured binary field name to binary format.
      */
-    static void data2bin(json &item, int depth = 0);
+    static void data2bin(json &item, bool extended = false, int depth = 0);
 
     /**
      * @brief Convert binary data fields to hex string in JSON object
@@ -40,9 +41,10 @@ public:
     /**
      * @brief Convert JSON object to CBOR binary format
      * @param src Source JSON object to convert
+     * @param extended Enable CBOR+ext (hex arrays in "data" and extended hex fields)
      * @return Vector containing CBOR binary data
      */
-    static std::vector<uint8_t> Json2Cbor(const json &src);
+    static std::vector<uint8_t> Json2Cbor(const json &src, bool extended = false);
 
     /**
      * @brief Convert CBOR binary data to JSON object
@@ -50,6 +52,7 @@ public:
      * @return JSON object
      */
     static json Cbor2Json(const std::vector<uint8_t> &src);
+    static json Cbor2Json(const uint8_t *data, size_t size);
 
     static std::vector<uint8_t> Str2Bin(const std::string &hexString, std::string &error);
     static std::string Bin2Str(const std::vector<uint8_t> &bin);

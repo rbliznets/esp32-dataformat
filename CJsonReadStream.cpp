@@ -9,6 +9,7 @@
 #include "CJsonReadStream.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include <algorithm>
 
 static const char *TAG = "json";
 
@@ -18,9 +19,10 @@ static const char *TAG = "json";
  * @param auto_free Automatic buffer memory deallocation flag
  * @param resync Restart on "{number}" found inside incomplete JSON object
  * @param abort_byte Optional out-of-band byte (0 disables)
+ * @param allow_cbor Enable framed CBOR (0xFE + uint16_be len + CBOR) alongside JSON
  */
-CJsonReadStream::CJsonReadStream(uint16_t max_size, bool auto_free, bool resync, uint8_t abort_byte)
-    : mSize(max_size), mFree(auto_free), mResync(resync), mAbortByte(abort_byte)
+CJsonReadStream::CJsonReadStream(uint16_t max_size, bool auto_free, bool resync, uint8_t abort_byte, bool allow_cbor)
+    : mSize(max_size), mFree(auto_free), mResync(resync), mAbortByte(abort_byte), mAllowCbor(allow_cbor)
 {
 }
 
@@ -49,6 +51,9 @@ void CJsonReadStream::free()
     mMark = 0;
     mBufIndex = 0;
     mOverflow = false;
+    mCborState = ECborState::None;
+    mCborLen = 0;
+    mCborRemaining = 0;
 #ifdef CONFIG_DATAFORMAT_JSON_STRING_AWARE
     mInString = false;
     mEscape = false;
@@ -96,7 +101,7 @@ void CJsonReadStream::append(const uint8_t *data, int size)
     mBufIndex = static_cast<uint16_t>(mBufIndex + size);
 }
 
-void CJsonReadStream::pushFrame(std::string frame)
+void CJsonReadStream::pushFrame(std::string frame, bool isCbor)
 {
     if (mStrings.size() >= kMaxQueuedStrings)
     {
@@ -104,7 +109,7 @@ void CJsonReadStream::pushFrame(std::string frame)
                  static_cast<unsigned>(mStrings.size()));
         mStrings.pop_front();
     }
-    mStrings.push_back(std::move(frame));
+    mStrings.push_back(SFrame{std::move(frame), isCbor});
 }
 
 /**
@@ -120,7 +125,7 @@ void CJsonReadStream::pushFrame(std::string frame)
 bool CJsonReadStream::add(uint8_t *data, uint16_t size)
 {
     if (data == nullptr || size == 0)
-        return (mCount != 0);
+        return (mCount != 0) || (mCborState != ECborState::None);
 
     int start = -1; // Index of current JSON object start in data (-1 - started in previous data)
     int i;
@@ -128,6 +133,60 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
     // Process each byte of data
     for (i = 0; i < size; i++)
     {
+        if (mCborState != ECborState::None)
+        {
+            if (mCborState == ECborState::LenHi)
+            {
+                mCborLen = static_cast<uint16_t>(static_cast<uint16_t>(data[i]) << 8);
+                mCborState = ECborState::LenLo;
+                continue;
+            }
+            if (mCborState == ECborState::LenLo)
+            {
+                mCborLen = static_cast<uint16_t>(mCborLen | data[i]);
+                if (mCborLen == 0)
+                {
+                    // Keepalive frame (0xFE 0x00 0x00)
+                    mCborState = ECborState::None;
+                }
+                else
+                {
+                    mBufIndex = 0;
+                    mCborRemaining = mCborLen;
+                    if (mCborLen > mSize)
+                    {
+                        ESP_LOGW(TAG, "cbor datasize %u > bufsize %u, frame dropped",
+                                 static_cast<unsigned>(mCborLen), static_cast<unsigned>(mSize));
+                        mOverflow = true;
+                    }
+                    else
+                    {
+                        mOverflow = false;
+                    }
+                    mCborState = ECborState::Payload;
+                }
+                continue;
+            }
+            // ECborState::Payload
+            const size_t avail = static_cast<size_t>(size - i);
+            const size_t take = std::min<size_t>(avail, mCborRemaining);
+            if (!mOverflow)
+                append(&data[i], static_cast<int>(take));
+            mCborRemaining = static_cast<uint16_t>(mCborRemaining - take);
+            i += static_cast<int>(take) - 1;
+            if (mCborRemaining == 0)
+            {
+                if (!mOverflow && (mBuf != nullptr))
+                {
+                    pushFrame(std::string(reinterpret_cast<const char *>(mBuf), mBufIndex), true);
+                }
+                mBufIndex = 0;
+                mOverflow = false;
+                mCborLen = 0;
+                mCborState = ECborState::None;
+            }
+            continue;
+        }
         if (mAbortByte != 0 && data[i] == mAbortByte)
         {
             // An unescaped control byte cannot be part of a valid JSON string.
@@ -150,6 +209,14 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
                 mInString = false;
                 mEscape = false;
 #endif
+            }
+            else if (mAllowCbor && (data[i] == kCborFrameMagic))
+            {
+                mCborState = ECborState::LenHi;
+                mCborLen = 0;
+                mCborRemaining = 0;
+                mBufIndex = 0;
+                mOverflow = false;
             }
         }
         else
@@ -235,7 +302,7 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
         else
             append(data, size); // Continuation of previously started object
     }
-    else
+    else if (mCborState == ECborState::None)
     {
         // All objects completed - free buffer if needed
         if (mFree && (mBuf != nullptr))
@@ -245,7 +312,7 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
         }
     }
 
-    return (mCount != 0); // Return true if there are incomplete objects
+    return (mCount != 0) || (mCborState != ECborState::None); // Return true if there are incomplete frames
 }
 
 /**
@@ -257,12 +324,22 @@ bool CJsonReadStream::add(uint8_t *data, uint16_t size)
  */
 bool CJsonReadStream::get(std::string &str)
 {
+    bool isCbor = false;
+    return get(str, isCbor);
+}
+
+bool CJsonReadStream::get(std::string &str, bool &isCbor)
+{
     if (mStrings.size() != 0)
     {
-        str = mStrings.front(); // Get first string
-        mStrings.pop_front();   // Remove it from list
+        str = std::move(mStrings.front().data);
+        isCbor = mStrings.front().isCbor;
+        mStrings.pop_front();
         return true;
     }
     else
+    {
+        isCbor = false;
         return false;
+    }
 }

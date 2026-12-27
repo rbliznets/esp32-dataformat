@@ -53,14 +53,29 @@ bool decodeHexStrict(const std::string &hexString, std::vector<uint8_t> &out, st
 } // namespace
 
 #ifdef CONFIG_CBOR_BINARY_FIELD
+namespace
+{
+bool isExtendedHexField(const std::string &key)
+{
+	return (key == CONFIG_CBOR_BINARY_FIELD_NAME) ||
+		   (key == "mac") ||
+		   (key == "uuid") ||
+		   (key == "esp") ||
+		   (key == "mark") ||
+		   (key == "personal") ||
+		   (key == "key");
+}
+} // namespace
+
 /**
  * @brief Convert string data to binary format in JSON object
  * @param item JSON object to process
+ * @param extended Enable CBOR+ext binary conversion
  *
  * This function recursively searches for fields with the configured binary field name
  * and converts their string values from hex representation to binary format.
  */
-void CJsonConvertor::data2bin(json &item, int depth)
+void CJsonConvertor::data2bin(json &item, bool extended, int depth)
 {
 	if (depth >= kMaxDepth)
 		return;
@@ -68,8 +83,9 @@ void CJsonConvertor::data2bin(json &item, int depth)
 	// Iterate through all key-value pairs in the JSON object
 	for (auto &[key, val] : item.items())
 	{
+		const bool isBinaryKey = extended ? isExtendedHexField(key) : (key == CONFIG_CBOR_BINARY_FIELD_NAME);
 		// Check if this is the configured binary field and it's a string
-		if ((key == CONFIG_CBOR_BINARY_FIELD_NAME) && (val.is_string()))
+		if (isBinaryKey && val.is_string())
 		{
 			// Get the hex string value
 			const std::string &hexString = val.template get_ref<const std::string &>();
@@ -79,10 +95,30 @@ void CJsonConvertor::data2bin(json &item, int depth)
 				val = json::binary(std::move(data));
 			}
 		}
+		// Extended mode: also convert arrays of hex strings under CONFIG_CBOR_BINARY_FIELD_NAME (e.g. Codec2/AMR-WB frames)
+		else if (extended && (key == CONFIG_CBOR_BINARY_FIELD_NAME) && val.is_array())
+		{
+			for (auto &elem : val)
+			{
+				if (elem.is_string())
+				{
+					const std::string &hexString = elem.template get_ref<const std::string &>();
+					std::vector<uint8_t> data;
+					if (decodeHexStrict(hexString, data))
+					{
+						elem = json::binary(std::move(data));
+					}
+				}
+				else if (elem.is_object() || elem.is_array())
+				{
+					data2bin(elem, extended, depth + 1);
+				}
+			}
+		}
 		// If value is object or array, recursively process its contents
 		else if ((val.is_object() || val.is_array()))
 		{
-			data2bin(val, depth + 1);
+			data2bin(val, extended, depth + 1);
 		}
 	}
 }
@@ -132,15 +168,16 @@ void CJsonConvertor::bin2data(json &item, int depth)
  *
  * Converts JSON to CBOR format, with optional binary field processing if enabled.
  */
-std::vector<uint8_t> CJsonConvertor::Json2Cbor(const json &src)
+std::vector<uint8_t> CJsonConvertor::Json2Cbor(const json &src, bool extended)
 {
 	std::vector<std::uint8_t> res;
 #ifdef CONFIG_CBOR_BINARY_FIELD
 	// Work on a copy so caller's JSON object is never mutated in place
 	json copy = src;
-	data2bin(copy);
+	data2bin(copy, extended);
 	const json &source = copy;
 #else
+	(void)extended;
 	const json &source = src;
 #endif
 	try
@@ -165,7 +202,15 @@ std::vector<uint8_t> CJsonConvertor::Json2Cbor(const json &src)
  */
 json CJsonConvertor::Cbor2Json(const std::vector<uint8_t> &src)
 {
-	json res = json::from_cbor(src, true, false);
+	return Cbor2Json(src.data(), src.size());
+}
+
+json CJsonConvertor::Cbor2Json(const uint8_t *data, size_t size)
+{
+	if ((data == nullptr) || (size == 0))
+		return json();
+
+	json res = json::from_cbor(data, data + size, true, false);
 	if (res.is_discarded())
 	{
 		ESP_LOGE(TAG, "Failed to parse CBOR");
