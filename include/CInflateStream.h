@@ -1,6 +1,6 @@
 /*!
     \file
-    \brief Streaming zlib/gzip decompressor backed by ESP32 ROM miniz (PSRAM buffers).
+    \brief Streaming zlib decompressor backed by ESP32 ROM miniz (PSRAM buffers).
 */
 
 #pragma once
@@ -11,7 +11,7 @@
 
 struct tinfl_decompressor_tag;
 
-/// @brief Streaming RFC 1950 (zlib) and RFC 1952 (gzip) decompressor.
+/// @brief Streaming RFC 1950 (zlib) decompressor.
 ///
 /// Allocates tinfl_decompressor (~11 KB) and its 32 KB circular LZ dictionary
 /// in PSRAM when available (falling back to default heap), keeping task stack
@@ -19,17 +19,9 @@ struct tinfl_decompressor_tag;
 class CInflateStream
 {
 public:
-    enum class EFormat : uint8_t
-    {
-        Auto = 0,
-        Zlib,
-        Gzip
-    };
-
     using OutputFn = std::function<bool(const uint8_t *data, size_t size)>;
 
     static bool isZlibHeader(uint8_t b0, uint8_t b1);
-    static bool isGzipHeader(uint8_t b0, uint8_t b1);
     static bool isCompressedHeader(uint8_t b0, uint8_t b1);
 
     CInflateStream() = default;
@@ -38,7 +30,7 @@ public:
     CInflateStream &operator=(const CInflateStream &) = delete;
 
     /// @brief Allocate buffers and prepare a new decompression session.
-    bool begin(EFormat format = EFormat::Auto);
+    bool begin();
 
     /// @brief Release buffers and reset all session state.
     void reset();
@@ -46,7 +38,7 @@ public:
     /// @brief Feed compressed bytes; invokes onOut for each unpacked chunk.
     bool feed(const uint8_t *in, size_t inSize, const OutputFn &onOut);
 
-    /// @brief Finalize stream and verify EOF + checksum (Adler-32 for zlib, CRC32+ISIZE for gzip).
+    /// @brief Finalize stream and verify EOF + Adler-32 checksum.
     bool finish(const OutputFn &onOut);
 
     bool isActive() const { return mDecomp != nullptr; }
@@ -60,20 +52,12 @@ private:
     {
         Idle = 0,
         Detect,
-        GzipHeader,
-        GzipExtraLen,
-        GzipExtraData,
-        GzipName,
-        GzipComment,
-        GzipHcrc,
         Inflate,
-        GzipTrailer,
         Done,
         Error
     };
 
     bool fail(const char *msg);
-    void advanceGzipHeader(uint8_t completedBit);
     bool pumpInflate(const uint8_t *&curIn, size_t &availIn, bool hasMoreInput, const OutputFn &onOut);
 
     tinfl_decompressor_tag *mDecomp = nullptr;
@@ -81,13 +65,8 @@ private:
     size_t mDictOfs = 0;
     size_t mTotalIn = 0;
     size_t mTotalOut = 0;
-    uint32_t mCrc32 = 0;
-    EFormat mRequestedFormat = EFormat::Auto;
-    EFormat mFormat = EFormat::Auto;
     EState mState = EState::Idle;
-    uint8_t mGzipFlags = 0;
-    uint8_t mHdrBuf[10] = {};
+    uint8_t mHdrBuf[2] = {};
     uint8_t mHdrPos = 0;
-    uint16_t mSkipBytes = 0;
     const char *mError = "";
 };

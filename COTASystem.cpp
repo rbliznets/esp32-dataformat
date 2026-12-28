@@ -540,7 +540,7 @@ void COTASystem::handleCommand(const json &request, json &result, bool compresse
         {
             abortLocked();
         }
-        if (compressed && !mInflate.begin(CInflateStream::EFormat::Auto))
+        if (compressed && !mInflate.begin())
         {
             result["error"] = mInflate.error();
             return;
@@ -555,7 +555,7 @@ void COTASystem::handleCommand(const json &request, json &result, bool compresse
     if (begin)
     {
         abortLocked();
-        if (compressed && !mInflate.begin(CInflateStream::EFormat::Auto))
+        if (compressed && !mInflate.begin())
         {
             result["error"] = mInflate.error();
             writeEvent(false);
@@ -643,7 +643,7 @@ json COTASystem::update(const uint8_t *data, uint32_t size)
     bool ok = false;
     if (compressed)
     {
-        if (!mInflate.begin(CInflateStream::EFormat::Auto))
+        if (!mInflate.begin())
         {
             result["error"] = mInflate.error();
         }

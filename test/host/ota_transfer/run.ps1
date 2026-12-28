@@ -44,7 +44,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "OTA transfer test compilation failed ($LASTEXITCODE)." }
     foreach ($scenario in @('stream', 'combined-end', 'buffer', 'file-buffer', 'trial-confirm', 'trial-timeout',
                             'trial-no-timer', 'trial-confirm-error', 'trial-lost-selection', 'ota-state-not-found',
-                            'zip-zlib', 'zip-gzip', 'zip-errors', 'zip-buffer')) {
+                            'zip-zlib', 'zip-errors', 'zip-buffer')) {
         & '.\ota_transfer_tests.exe' $scenario
         if ($LASTEXITCODE -ne 0) { throw "OTA transfer scenario $scenario failed ($LASTEXITCODE)." }
     }

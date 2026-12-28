@@ -477,34 +477,6 @@ void testZipZlib()
     assert(retry.at("mode") == "end" && retry.at("offset") == p2Zlib.size() / 2 && retry.at("written") == expected.size());
 }
 
-void testZipGzip()
-{
-    // Real gzip stream with FNAME="fw.bin" of the 37-byte image
-    const esp_partition_t bigSlot{64, "slot_big"};
-    nextPartition = &bigSlot;
-    const std::string p2Gzip =
-        "1f8b08080000000002ff66772e62696e007be9e8e4ec828c0d0c8d8c4d4ccdcc2d2c112c00df4d0b9825000000";
-    const std::vector<uint8_t> expected = {
-        0xE9, 'A','B','C','D','A','B','C','D','A','B','C','D','A','B','C','D',
-        '0','1','2','3','4','5','6','7','8','9','0','1','2','3','4','5','6','7','8','9'};
-
-    assert(otaZip({{"mode", "begin"}}).at("mode") == "begin");
-    // Feed 1 byte at a time to stress gzip header + deflate + trailer state machine
-    size_t rxOfs = 0;
-    for (size_t pos = 0; pos < p2Gzip.size(); pos += 2)
-    {
-        const auto r = otaZip({{"offset", rxOfs}, {"data", p2Gzip.substr(pos, 2)}});
-        assert(!r.contains("error"));
-        rxOfs += 1;
-        assert(r.at("offset") == rxOfs);
-    }
-    const auto done = otaZip({{"mode", "end"}});
-    assert(done.at("mode") == "end");
-    assert(done.at("offset") == p2Gzip.size() / 2);
-    assert(done.at("written") == expected.size());
-    assert(written == expected);
-}
-
 void testZipErrors()
 {
     const esp_partition_t bigSlot{64, "slot_big"};
@@ -518,11 +490,11 @@ void testZipErrors()
     assert(otaZip({{"mode", "begin"}}).at("mode") == "begin");
     expectError(otaZip({{"offset", 0}, {"data", "789c7bc9c8c4ccc2cac60e0007a40107"}}), "zlib checksum mismatch");
 
-    // 3. Corrupted gzip CRC32
+    // 3. Unsupported gzip / PKZIP headers rejected (only zlib supported)
     assert(otaZip({{"mode", "begin"}}).at("mode") == "begin");
-    expectError(otaZip({{"offset", 0},
-                        {"data", "1f8b08080000000002ff6d616e65742e62696e007bc9c8c4ccc2cac60e00d556351508000000"}}),
-                "gzip crc mismatch");
+    expectError(otaZip({{"offset", 0}, {"data", "1f8b0800"}}), "unsupported compressed header");
+    assert(otaZip({{"mode", "begin"}}).at("mode") == "begin");
+    expectError(otaZip({{"offset", 0}, {"data", "504b0304"}}), "unsupported compressed header");
 
     // 4. Truncated stream caught on end
     assert(otaZip({{"mode", "begin"}}).at("mode") == "begin");
@@ -538,12 +510,12 @@ void testZipErrors()
 
 void testZipBuffer()
 {
-    // COTASystem::update() transparently unpacks zlib/gzip buffers
+    // COTASystem::update() transparently unpacks zlib buffers
     nextPartition = &slotA; // 8 bytes
-    const std::vector<uint8_t> p1Gzip = {
-        0x1f,0x8b,0x08,0x08,0x00,0x00,0x00,0x00,0x02,0xff,0x6d,0x61,0x6e,0x65,0x74,0x2e,0x62,0x69,0x6e,0x00,
-        0x7b,0xc9,0xc8,0xc4,0xcc,0xc2,0xca,0xc6,0x0e,0x00,0xd5,0x56,0x35,0x14,0x08,0x00,0x00,0x00};
-    const auto r = COTASystem::update(p1Gzip.data(), static_cast<uint32_t>(p1Gzip.size()));
+    // Real zlib stream of {0xE9, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+    const std::vector<uint8_t> p1Zlib = {
+        0x78,0x9c,0x7b,0xc9,0xc8,0xc4,0xcc,0xc2,0xca,0xc6,0x0e,0x00,0x07,0xa4,0x01,0x06};
+    const auto r = COTASystem::update(p1Zlib.data(), static_cast<uint32_t>(p1Zlib.size()));
     assert(r.at("ok") == "firmware was saved");
     assert((written == std::vector<uint8_t>{0xE9, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}));
 }
@@ -559,7 +531,6 @@ int main(int argc, char **argv)
     else if (scenario == "file-buffer") testFileBuffer();
     else if (scenario == "ota-state-not-found") testMissingState();
     else if (scenario == "zip-zlib") testZipZlib();
-    else if (scenario == "zip-gzip") testZipGzip();
     else if (scenario == "zip-errors") testZipErrors();
     else if (scenario == "zip-buffer") testZipBuffer();
     else if (scenario.starts_with("trial-")) testTrial(scenario);
